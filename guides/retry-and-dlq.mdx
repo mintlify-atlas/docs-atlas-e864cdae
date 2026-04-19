@@ -1,0 +1,235 @@
+---
+title: "Retry, backoff, and dead letter queue in PgQue"
+description: "Use nack to schedule retries with configurable delay. Events that exhaust their retry budget are routed to the dead letter queue automatically."
+---
+
+PgQue handles consumer failures through a two-tier mechanism: `nack` schedules retry delivery after a configurable delay, and when a message exhausts its retry budget it moves to `pgque.dead_letter` for manual inspection and replay. This page walks the full flow from first failure to DLQ resolution.
+
+## How failures flow through the system
+
+When a consumer fails to process an event, it calls `pgque.nack` with the event, a retry delay, and an optional reason string. PgQue inspects the event's `retry_count`:
+
+- If `retry_count` is below the queue's `max_retries`, the event is placed on the internal retry queue and re-delivered after the specified delay.
+- If `retry_count >= max_retries`, the event is routed to `pgque.dead_letter` instead.
+
+The move from retry queue back to the main event stream is handled by `pgque.maint_retry_events`. In production, `pgque.start()` schedules this automatically. In manual or test environments, you call it yourself.
+
+## Setting the retry budget
+
+Configure `max_retries` per queue using `pgque.set_queue_config`. The parameter name omits the `queue_` prefix — the function prepends it:
+
+```sql
+select pgque.set_queue_config('orders', 'max_retries', '3');
+```
+
+The default is no limit. Set it before your first nack, or update it at any time — the new value applies to the next nack call.
+
+## The nack + ack pattern
+
+<Warning>
+`nack` and `ack` are not alternatives — both are required on the same batch. `nack` schedules a retry (or routes to DLQ) for a specific event. `ack` closes the batch and advances the consumer cursor. Without `ack`, the consumer never moves forward and the same batch is redelivered on every `receive` call.
+</Warning>
+
+The pattern in a `do` block:
+
+```sql
+do $$
+declare
+    v_msg pgque.message;
+begin
+    select * into v_msg
+    from pgque.receive('orders', 'processor', 1)
+    limit 1;
+
+    -- nack this event: retry after 0 seconds (immediate), with a reason
+    perform pgque.nack(
+        v_msg.batch_id,
+        v_msg,
+        '0 seconds'::interval,
+        'simulated failure'
+    );
+
+    -- ack closes the batch and advances the cursor
+    perform pgque.ack(v_msg.batch_id);
+end $$;
+```
+
+For production use, vary the delay to implement backoff:
+
+```sql
+perform pgque.nack(
+    v_msg.batch_id,
+    v_msg,
+    interval '5 minutes',
+    'validation failed: missing required field'
+);
+```
+
+## Full retry cycle example
+
+The following walkthrough mirrors tutorial steps 7 and 8. It sets `max_retries = 2` so the DLQ is reachable in a short demo.
+
+<Steps>
+  <Step title="Set the retry budget">
+    ```sql
+    select pgque.set_queue_config('orders', 'max_retries', '2');
+    ```
+  </Step>
+
+  <Step title="Send an event, tick, and receive it">
+    ```sql
+    select pgque.send('orders', '{"order_id": 43, "total": 10.00}'::jsonb);
+    select pgque.force_tick('orders');
+    select pgque.ticker();
+    select * from pgque.receive('orders', 'processor', 100);
+    ```
+
+    ```
+     msg_id | batch_id | type    | payload                            | retry_count | ...
+    --------+----------+---------+------------------------------------+-------------+----
+          2 |        2 | default | {"order_id": 43, "total": 10.00}   |             |
+    (1 row)
+    ```
+
+    `retry_count` is `NULL` — this is the first delivery attempt.
+  </Step>
+
+  <Step title="Nack the event (first failure)">
+    ```sql
+    do $$
+    declare
+        v_msg pgque.message;
+    begin
+        select * into v_msg from pgque.receive('orders', 'processor', 1) limit 1;
+        perform pgque.nack(v_msg.batch_id, v_msg, '0 seconds'::interval, 'simulated failure');
+        perform pgque.ack(v_msg.batch_id);
+    end $$;
+    ```
+  </Step>
+
+  <Step title="Move retry events back and tick">
+    ```sql
+    select pgque.maint_retry_events();
+    select pgque.force_tick('orders');
+    select pgque.ticker();
+    select * from pgque.receive('orders', 'processor', 100);
+    ```
+
+    ```
+     msg_id | batch_id | type    | payload                            | retry_count | ...
+    --------+----------+---------+------------------------------------+-------------+----
+          2 |        3 | default | {"order_id": 43, "total": 10.00}   |           1 |
+    (1 row)
+    ```
+
+    Same `msg_id = 2`, new `batch_id = 3`, `retry_count = 1`.
+  </Step>
+
+  <Step title="Nack again to drive the event to the DLQ">
+    Run the nack block and maint/tick cycle twice more. When `retry_count >= max_retries`, the next `nack` call routes to `pgque.dead_letter` instead of the retry queue.
+
+    ```sql
+    do $$
+    declare
+        v_msg pgque.message;
+    begin
+        select * into v_msg from pgque.receive('orders', 'processor', 1) limit 1;
+        perform pgque.nack(v_msg.batch_id, v_msg, '0 seconds'::interval, 'still failing');
+        perform pgque.ack(v_msg.batch_id);
+    end $$;
+
+    select pgque.maint_retry_events();
+    select pgque.force_tick('orders');
+    select pgque.ticker();
+    ```
+
+    After the second cycle, `receive` returns nothing — the event is in the DLQ.
+  </Step>
+</Steps>
+
+## The `retry_count` field
+
+Every `pgque.message` row has a `retry_count` field:
+
+- `NULL` on first delivery.
+- `1` on the first retry, `2` on the second, and so on.
+
+Use it in handler logic to escalate or vary behavior on repeated failures:
+
+```sql
+if v_msg.retry_count is not null and v_msg.retry_count >= 2 then
+    -- log at ERROR level, alert on-call
+end if;
+```
+
+## Dead letter queue operations
+
+Once an event is in `pgque.dead_letter`, four functions let you inspect, replay, or discard it.
+
+### Inspect
+
+```sql
+select dl_id, dl_reason, ev_id, ev_retry, ev_data
+from pgque.dlq_inspect('orders');
+```
+
+```
+ dl_id | dl_reason     | ev_id | ev_retry | ev_data
+-------+---------------+-------+----------+----------------------------------
+     1 | still failing |     2 |        2 | {"order_id": 43, "total": 10.00}
+(1 row)
+```
+
+`ev_retry` is the retry count at the time the event was routed to the DLQ. `dl_reason` is the string passed to the last `nack` call.
+
+### Replay a single entry
+
+After fixing the upstream bug, re-enqueue one entry by its `dl_id`:
+
+```sql
+-- returns the new ev_id in the main queue
+select pgque.dlq_replay(1);
+```
+
+The event re-enters the main queue with a fresh event id. The DLQ row is removed. It will be delivered on the next tick.
+
+### Replay all entries for a queue
+
+```sql
+select pgque.dlq_replay_all('orders');
+```
+
+Returns the count of events replayed.
+
+### Purge old entries
+
+```sql
+-- purge entries older than 7 days
+select pgque.dlq_purge('orders', interval '7 days');
+
+-- purge everything (useful in test environments)
+select pgque.dlq_purge('orders', '0 seconds'::interval);
+```
+
+<Warning>
+`dlq_purge` is destructive. Inspect the DLQ with `dlq_inspect` before purging in production.
+</Warning>
+
+## How `maint_retry_events` works in production
+
+In manual operation you call `pgque.maint_retry_events()` yourself. In production, `pgque.start()` schedules it automatically via pg_cron:
+
+```sql
+select pgque.start();
+```
+
+This creates four cron jobs: `pgque_ticker` (every 1 s), `pgque_retry_events` (every 30 s), `pgque_maint` (every 30 s), and `pgque_rotate_step2` (every 10 s). You never need to call `maint_retry_events` by hand when `start()` has been run.
+
+<CardGroup cols={2}>
+  <Card title="Exactly-once processing" icon="check-double" href="/guides/exactly-once">
+    Combine transactional ack with your writes to avoid double-processing on retry.
+  </Card>
+  <Card title="Monitor queue health" icon="chart-line" href="/guides/monitoring">
+    Track retry depth and DLQ growth with get_queue_info and get_consumer_info.
+  </Card>
+</CardGroup>

@@ -1,0 +1,101 @@
+---
+title: "PgQue vs PGMQ, River, pg-boss, Que, and PgQ"
+description: "Feature-by-feature comparison of PgQue with PGMQ, River, pg-boss, Que, and the original PgQ. Includes architecture notes and guidance on when to use each."
+---
+
+PgQue occupies a specific position in the Postgres queue landscape: an **event/message queue** modeled after Kafka topics, not a job queue framework. This page compares it with the most common alternatives, explains the architectural differences that matter, and helps you choose the right tool.
+
+## Feature comparison
+
+| Feature | PgQue | PgQ | PGMQ | River | Que | pg-boss |
+|---------|-------|-----|------|-------|-----|---------|
+| Snapshot-based batching (no row locks) | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Zero bloat under sustained load | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| No external daemon or worker binary | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ |
+| Pure SQL install, managed Postgres ready | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
+| Language-agnostic SQL API | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
+| Multiple independent consumers (fan-out) | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ |
+| Built-in retry with backoff | ✅ | ✅ | ⚠️ | ✅ | ✅ | ✅ |
+| Built-in dead letter queue | ✅ | ❌ | ⚠️ | ⚠️ | ❌ | ✅ |
+
+**Legend:** ✅ yes · ❌ no · ⚠️ partial / indirect
+
+## Notes on each alternative
+
+### PgQ
+
+[PgQ](https://github.com/pgq/pgq) is the original Skype queue engine (~2006), designed by Marko Kreen to run messaging for hundreds of millions of users. PgQue is a direct descendant: it uses the same snapshot/rotation architecture and inherits PgQ's battle-tested PL/pgSQL engine.
+
+The key difference is deployment constraints. Standard PgQ requires a C extension (`pgq`) and an external daemon (`pgqd`) — neither of which is available on managed Postgres providers (RDS, Aurora, Cloud SQL, Supabase, Neon, and others). PgQue removes both constraints by reimplementing everything in pure PL/pgSQL and using `pg_cron` (or an external scheduler) for ticking.
+
+If you can install C extensions and run `pgqd`, classic PgQ is a proven choice. If you run managed Postgres or want a simpler operational footprint, PgQue is the drop-in alternative.
+
+### PGMQ
+
+[PGMQ](https://github.com/tembo-io/pgmq) uses **visibility timeouts** rather than snapshot-based batching. When a consumer reads a message, it becomes invisible to other consumers for a configurable window. If the consumer doesn't delete it within that window, it becomes visible again — similar to Amazon SQS.
+
+This model creates dead tuples: `UPDATE` marks a message invisible, then `DELETE` removes it on acknowledgement. Under sustained load, autovacuum must keep pace with the delete rate or bloat accumulates.
+
+PGMQ does not have configurable backoff on retries (retry is visibility-timeout re-delivery via `read_ct` tracking) and does not support multiple independent consumers receiving every event — each message goes to one consumer.
+
+### River
+
+[River](https://riverqueue.com) is a Go job queue built on Postgres. It provides a polished worker framework with per-job lifecycle tracking, priorities, unique jobs, cron scheduling, and a UI dashboard.
+
+River requires a **Go worker binary** as part of your deployment — it is not usable from Python, Ruby, Node.js, or plain SQL. It uses `SKIP LOCKED` for job claiming, which creates dead tuples that require autovacuum. The River team is aware of this and has tracked autovacuum starvation issues ([River issue #59](https://github.com/riverqueue/river/issues/59)).
+
+If you are building a Go service and need a full job queue framework, River is an excellent choice. If you need language-agnostic access or fan-out semantics, it is not the right fit.
+
+### Que
+
+[Que](https://github.com/que-rb/que) is a Ruby job queue that uses Postgres **advisory locks** rather than `SKIP LOCKED` for job claiming. This avoids dead tuples from the claiming step — but completed jobs are still `DELETE`d, which does create dead tuples. Brandur's [well-known post on Postgres queue bloat](https://brandur.org/postgres-queues) documented this failure at Heroku, where Que was the queue in production.
+
+Que is Ruby-only. It has no SQL API usable from other languages and no native fan-out.
+
+### pg-boss
+
+[pg-boss](https://github.com/timgit/pg-boss) is a Node.js job queue with a rich feature set: priorities, throttling, cron, singletons, multi-server coordination, and a publish/subscribe fan-out API.
+
+pg-boss's fan-out is **copy-per-queue**: `publish()` inserts one job row per subscriber. At 10 subscribers and 1000 events/second, that is 10,000 inserts/second, each of which will eventually be deleted, creating 10,000 dead tuples/second for autovacuum to clean. PgQue's shared log writes one event row regardless of how many consumers are subscribed.
+
+pg-boss is Node.js-only. If you want a full Node.js job framework, it is a solid choice. If you want language-agnostic fan-out without data duplication, the models are fundamentally different.
+
+## What differentiates PgQue
+
+### 1. Zero event-table bloat, by design
+
+Every `SKIP LOCKED`-based queue — PGMQ, River, pg-boss, Oban, graphile-worker, and others — eventually calls `DELETE` (or `UPDATE` + `DELETE`) to remove processed jobs. Each of these operations marks rows as dead and relies on autovacuum to reclaim space. Under sustained high-throughput workloads, autovacuum cannot keep up.
+
+This is not a theoretical concern. It has caused documented production failures:
+
+- **[Brandur/Heroku (2015)](https://brandur.org/postgres-queues)** — 60,000-job backlog accumulated in one hour; Que was the queue.
+- **[PlanetScale (2026)](https://planetscale.com/blog/keeping-a-postgres-queue-healthy)** — death spiral at 800 jobs/second with OLAP queries pinning the xmin horizon.
+- **[River issue #59](https://github.com/riverqueue/river/issues/59)** — autovacuum starvation reported in production.
+
+Oban Pro responded by adding table partitioning to bound the dead-tuple window. PGMQ ships aggressive autovacuum settings as a workaround. PgQue's `TRUNCATE` rotation removes entire tables, producing zero dead tuples by construction. There is nothing to tune and no xmin horizon to worry about.
+
+### 2. Native fan-out on a shared log
+
+PgQue's consumer model is a **cursor on a shared event log**: each registered consumer has an independent position. One `INSERT` reaches all consumers. Late-joining consumers can catch up from any point in the rotation window.
+
+This is meaningfully different from two alternatives:
+
+- **Competing consumers** (SKIP LOCKED) — each event goes to exactly one worker. This is the job queue model; it works for task dispatch but cannot deliver the same event to multiple downstream services.
+- **pg-boss publish/subscribe** — inserts one copy of the event per subscriber at publish time. This achieves fan-out but at the cost of write amplification and proportional dead-tuple growth.
+
+PgQue's model is closer to a Kafka topic than to a job queue. If you need every downstream service to independently process every event (audit, analytics, multiple microservices reacting to the same order event), PgQue's shared log avoids duplicating data.
+
+## Category clarification
+
+River, Que, pg-boss, Oban, graphile-worker, solid\_queue, and good\_job are **job queue frameworks**. They manage per-job lifecycle (queued → running → completed/failed), support priorities and scheduling, and provide worker runtime abstractions for specific languages.
+
+PgQue is an **event/message queue**. It is optimized for high-throughput streaming with fan-out, not for individual job orchestration. There is no per-event lifecycle state, no priority field, no cron expression on events. If you want those features, a job queue is the right choice. If you want a durable event stream with multiple consumers and no bloat, PgQue is.
+
+<CardGroup cols={2}>
+  <Card title="How PgQue works" icon="gear" href="/concepts/how-it-works">
+    Ticks, batches, TRUNCATE rotation, and consumer cursors explained.
+  </Card>
+  <Card title="Latency trade-offs" icon="clock" href="/concepts/latency-tradeoffs">
+    When the ~1–2s delivery window is fine, and when to choose something else.
+  </Card>
+</CardGroup>

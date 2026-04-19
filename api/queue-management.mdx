@@ -1,0 +1,146 @@
+---
+title: "Queue management: create, drop, and configure"
+description: "Create and drop PgQue queues and tune per-queue settings including ticker thresholds, rotation period, retry limits, and pause state."
+---
+
+PgQue queue management functions let you create queues, remove them, and adjust their runtime configuration. All functions on this page are granted to `PUBLIC` by default — revoke and re-grant explicitly if your policy requires stricter control.
+
+---
+
+## pgque.create_queue(queue)
+
+```
+pgque.create_queue(queue text) → integer
+```
+
+Creates a queue named `queue` with default settings: three rotation tables and the built-in ticker. Returns `1` if the queue was created, `0` if a queue with that name already exists. The call is idempotent.
+
+<ParamField path="queue" type="text" required>
+  Name for the new queue. Must be unique within the database.
+</ParamField>
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+select pgque.create_queue('orders');
+```
+
+After creation, subscribe consumers before sending events so they do not miss early messages:
+
+```sql
+select pgque.create_queue('orders');
+select pgque.subscribe('orders', 'processor');
+```
+
+---
+
+## pgque.drop_queue(queue)
+
+```
+pgque.drop_queue(queue text) → integer
+```
+
+Drops `queue`. The call fails if any consumers are still subscribed — unsubscribe them first, or use the `force` overload.
+
+<ParamField path="queue" type="text" required>
+  Name of the queue to drop.
+</ParamField>
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+select pgque.drop_queue('orders');
+```
+
+---
+
+## pgque.drop_queue(queue, force)
+
+```
+pgque.drop_queue(queue text, force bool) → integer
+```
+
+Drops `queue`. When `force` is `true`, all attached consumers are unregistered automatically before the queue is removed.
+
+<ParamField path="queue" type="text" required>
+  Name of the queue to drop.
+</ParamField>
+
+<ParamField path="force" type="boolean" required>
+  When `true`, unregisters all consumers before dropping. When `false`, behaves like the one-argument overload and fails if consumers exist.
+</ParamField>
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+select pgque.drop_queue('orders', true);
+```
+
+<Warning>
+Dropping a queue is permanent. All unprocessed events are lost. If you only want to pause delivery, use `set_queue_config('queue', 'ticker_paused', 'true')` instead.
+</Warning>
+
+---
+
+## pgque.set_queue_config(queue, param, value)
+
+```
+pgque.set_queue_config(queue text, param text, value text) → integer
+```
+
+Sets one configuration parameter for `queue`. The `param` argument uses the **short name** — without the `queue_` prefix. PgQue prepends `queue_` automatically before writing to the configuration table.
+
+Returns `1` on success.
+
+<ParamField path="queue" type="text" required>
+  Name of the queue to configure.
+</ParamField>
+
+<ParamField path="param" type="text" required>
+  Parameter short name (without the `queue_` prefix). See the table below for all accepted values.
+</ParamField>
+
+<ParamField path="value" type="text" required>
+  New value for the parameter, passed as text. Postgres casts it to the appropriate type.
+</ParamField>
+
+**Grant:** `PUBLIC` (default)
+
+### Accepted parameters
+
+| Short name (`param`) | Full config key | Type | Description |
+|---|---|---|---|
+| `ticker_max_count` | `queue_ticker_max_count` | integer | Maximum number of events that trigger a tick before the idle period expires. |
+| `ticker_max_lag` | `queue_ticker_max_lag` | interval | Maximum time lag before a tick is forced, regardless of event count. |
+| `ticker_idle_period` | `queue_ticker_idle_period` | interval | How often the ticker checks for events when the queue is idle. |
+| `ticker_paused` | `queue_ticker_paused` | boolean | When `true`, the ticker stops issuing ticks — consumers see no new batches. |
+| `rotation_period` | `queue_rotation_period` | interval | How often the queue's event tables rotate. Default is two hours. |
+| `external_ticker` | `queue_external_ticker` | boolean | When `true`, the queue expects ticks from an external source rather than the built-in ticker. |
+| `max_retries` | `queue_max_retries` | integer | Maximum number of `nack` retries before an event is routed to the dead letter queue. |
+
+### Examples
+
+```sql
+-- Allow up to 10 retries before routing to the DLQ
+select pgque.set_queue_config('orders', 'max_retries', '10');
+
+-- Rotate event tables every 4 hours
+select pgque.set_queue_config('orders', 'rotation_period', '4 hours');
+
+-- Pause the ticker (stops new batch delivery)
+select pgque.set_queue_config('orders', 'ticker_paused', 'true');
+
+-- Resume the ticker
+select pgque.set_queue_config('orders', 'ticker_paused', 'false');
+
+-- Tick when 500 events accumulate or 3 seconds pass, whichever comes first
+select pgque.set_queue_config('orders', 'ticker_max_count', '500');
+select pgque.set_queue_config('orders', 'ticker_max_lag', '3 seconds');
+
+-- Check idle queue at most every 60 seconds
+select pgque.set_queue_config('orders', 'ticker_idle_period', '60 seconds');
+```
+
+<Note>
+The `param` value is the short name — pass `'max_retries'`, not `'queue_max_retries'`. PgQue adds the prefix for you.
+</Note>

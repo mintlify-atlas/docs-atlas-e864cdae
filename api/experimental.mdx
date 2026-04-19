@@ -1,0 +1,328 @@
+---
+title: "Experimental SQL: delayed delivery and observability"
+description: "Optional SQL modules for delayed message delivery, rich observability views, and a config API — not included in the default install."
+---
+
+PgQue ships a small set of experimental SQL modules under `sql/experimental/`. These files are **not** loaded by `\i sql/pgque.sql`. You must load them explicitly. API stability, signatures, and grants may change before a module is promoted into the default install.
+
+<Warning>
+Experimental features are not covered by stability guarantees. A function that exists in an experimental file today may be renamed, replaced, or removed in a future release without a deprecation period.
+</Warning>
+
+---
+
+## Loading experimental modules
+
+```sql
+-- Load delayed delivery support
+\i sql/experimental/delayed.sql
+
+-- Load observability views and functions
+\i sql/experimental/observability.sql
+
+-- Load the config convenience API
+\i sql/experimental/config_api.sql
+```
+
+Load only what you need. Each file is independent.
+
+---
+
+## Promotion rule
+
+An experimental feature is promoted into the default install when it is:
+
+1. **Clearly useful** — solves a problem that the core API does not.
+2. **Tested** — has passing regression tests across all supported Postgres versions (14–18).
+3. **Documented** — has a reference entry and at least one guide or example.
+4. **Simple** — does not add disproportionate complexity to the install.
+
+---
+
+## sql/experimental/delayed.sql
+
+This file adds delayed (scheduled) message delivery. Events are held in `pgque.delayed_events` until their delivery timestamp, then moved into the target queue by the maintenance function.
+
+### pgque.send_at
+
+```
+pgque.send_at(queue text, type text, payload jsonb, deliver_at timestamptz) → bigint
+```
+
+Schedules an event for future delivery. If `deliver_at <= now()`, the event is inserted directly into the queue like a normal `insert_event` call and returns a queue event id. Otherwise the event is inserted into `pgque.delayed_events` and returns the scheduled-entry id — **not** a queue event id.
+
+<ParamField path="queue" type="text" required>
+  Target queue name.
+</ParamField>
+
+<ParamField path="type" type="text" required>
+  Event type string.
+</ParamField>
+
+<ParamField path="payload" type="jsonb" required>
+  Event payload. Validated and canonicalized by Postgres.
+</ParamField>
+
+<ParamField path="deliver_at" type="timestamptz" required>
+  Earliest delivery time. Pass `now()` for immediate delivery.
+</ParamField>
+
+```sql
+-- Schedule delivery 2 hours from now
+select pgque.send_at(
+  'orders',
+  'order.reminder',
+  '{"order_id": 42}'::jsonb,
+  now() + interval '2 hours'
+);
+```
+
+<Note>
+The return value is a queue event id when `deliver_at <= now()` and a `pgque.delayed_events` row id otherwise. Do not mix them — they live in different tables.
+</Note>
+
+### pgque.maint_deliver_delayed
+
+```
+pgque.maint_deliver_delayed() → integer
+```
+
+Scans `pgque.delayed_events` for rows whose `deliver_at` has passed and moves them into their target queues. Returns the number of events promoted. Loading `delayed.sql` overrides `pgque.maint()` to chain this call in automatically, so no separate scheduler job is needed when using `pgque.start()`.
+
+```sql
+-- Call manually when testing delayed delivery without pg_cron
+select pgque.maint_deliver_delayed();
+```
+
+---
+
+## sql/experimental/observability.sql
+
+This file adds richer queue and consumer diagnostics beyond the built-in `get_queue_info` and `get_consumer_info` functions. All functions are `SECURITY DEFINER` with a pinned `search_path`. No explicit grants are defined — they default to PUBLIC.
+
+### pgque.queue_stats
+
+```
+pgque.queue_stats() → table(...)
+```
+
+Returns one row per queue with a comprehensive operational snapshot.
+
+<ResponseField name="queue_name" type="text">Queue name.</ResponseField>
+<ResponseField name="queue_id" type="int4">Internal queue id.</ResponseField>
+<ResponseField name="depth" type="bigint">Approximate number of unprocessed events across all consumers.</ResponseField>
+<ResponseField name="oldest_msg_age" type="interval">Age of the oldest unprocessed event.</ResponseField>
+<ResponseField name="consumers" type="int4">Number of registered consumers.</ResponseField>
+<ResponseField name="events_per_sec" type="numeric">Recent insert throughput.</ResponseField>
+<ResponseField name="cur_table" type="int4">Current rotation table index.</ResponseField>
+<ResponseField name="rotation_age" type="interval">Time since last table rotation.</ResponseField>
+<ResponseField name="rotation_period" type="interval">Configured rotation period.</ResponseField>
+<ResponseField name="ticker_paused" type="boolean">Whether the ticker is paused for this queue.</ResponseField>
+<ResponseField name="last_tick_time" type="timestamptz">Timestamp of the most recent tick.</ResponseField>
+<ResponseField name="last_tick_id" type="bigint">Id of the most recent tick.</ResponseField>
+<ResponseField name="dlq_count" type="bigint">Number of entries in the dead-letter queue for this queue.</ResponseField>
+
+```sql
+select queue_name, depth, consumers, events_per_sec
+from pgque.queue_stats();
+```
+
+### pgque.consumer_stats
+
+```
+pgque.consumer_stats() → table(...)
+```
+
+Returns one row per consumer across all queues.
+
+<ResponseField name="queue_name" type="text">Queue name.</ResponseField>
+<ResponseField name="consumer_name" type="text">Consumer name.</ResponseField>
+<ResponseField name="lag" type="interval">How far behind the consumer is relative to the latest tick.</ResponseField>
+<ResponseField name="pending_events" type="bigint">Estimated events not yet delivered to this consumer.</ResponseField>
+<ResponseField name="last_batch_start" type="timestamptz">When the most recent batch was opened.</ResponseField>
+<ResponseField name="batch_active" type="boolean">Whether a batch is currently open for this consumer.</ResponseField>
+<ResponseField name="batch_id" type="bigint">Current open batch id, or `NULL`.</ResponseField>
+
+```sql
+select consumer_name, lag, pending_events
+from pgque.consumer_stats()
+order by lag desc;
+```
+
+### pgque.queue_health
+
+```
+pgque.queue_health() → table(queue_name text, check_name text, status text, …)
+```
+
+Runs a set of operational checks per queue: stuck ticker, rotation lag, DLQ growth. Returns one row per check per queue with a status string (`ok`, `warning`, or `critical`).
+
+```sql
+select * from pgque.queue_health()
+where status <> 'ok';
+```
+
+### pgque.otel_metrics
+
+```
+pgque.otel_metrics() → table(metric_name text, metric_type text, metric_value numeric, labels jsonb)
+```
+
+Exports all PgQue metrics in OpenTelemetry-compatible format. Each row is one metric data point with a `labels` JSON object containing queue and consumer dimensions. Feed the output to a metrics scraper or export it to your observability platform.
+
+```sql
+select metric_name, metric_value, labels
+from pgque.otel_metrics()
+where metric_name = 'pgque.queue.depth';
+```
+
+### pgque.stuck_consumers
+
+```
+pgque.stuck_consumers(threshold interval default '1 hour') → table(queue_name text, consumer_name text, lag interval, last_active timestamptz)
+```
+
+Returns consumers whose lag exceeds `threshold`. Use this in alerting rules to detect consumers that have stopped processing.
+
+<ParamField path="threshold" type="interval" default="1 hour">
+  Minimum lag before a consumer is considered stuck.
+</ParamField>
+
+```sql
+-- Alert on consumers stuck for more than 15 minutes
+select * from pgque.stuck_consumers('15 minutes');
+```
+
+### pgque.in_flight
+
+```
+pgque.in_flight(queue text) → table(consumer_name text, batch_id bigint, batch_age interval, estimated_events bigint)
+```
+
+Lists every open (unfinished) batch for the given queue along with how long it has been open and an estimate of how many events it contains.
+
+<ParamField path="queue" type="text" required>
+  Queue name to inspect.
+</ParamField>
+
+```sql
+select * from pgque.in_flight('orders');
+```
+
+### pgque.throughput
+
+```
+pgque.throughput(queue text, period interval, bucket_size interval)
+  → table(bucket_start timestamptz, events bigint, events_per_sec numeric)
+```
+
+Returns time-bucketed throughput for a queue over the specified period. Useful for graphing event volume over time.
+
+<ParamField path="queue" type="text" required>
+  Queue name.
+</ParamField>
+
+<ParamField path="period" type="interval" required>
+  Total historical window to cover, e.g. `'1 hour'`.
+</ParamField>
+
+<ParamField path="bucket_size" type="interval" required>
+  Width of each time bucket, e.g. `'1 minute'`.
+</ParamField>
+
+```sql
+-- Events per minute over the last hour
+select * from pgque.throughput('orders', '1 hour', '1 minute')
+order by bucket_start;
+```
+
+### pgque.error_rate
+
+```
+pgque.error_rate(queue text, period interval, bucket_size interval)
+  → table(bucket_start timestamptz, retries bigint, dead_letters bigint)
+```
+
+Returns time-bucketed retry and dead-letter counts for a queue. Use alongside `throughput` to compute an error percentage.
+
+<ParamField path="queue" type="text" required>
+  Queue name.
+</ParamField>
+
+<ParamField path="period" type="interval" required>
+  Historical window to cover.
+</ParamField>
+
+<ParamField path="bucket_size" type="interval" required>
+  Width of each time bucket.
+</ParamField>
+
+```sql
+select * from pgque.error_rate('orders', '1 hour', '5 minutes')
+order by bucket_start;
+```
+
+---
+
+## sql/experimental/config_api.sql
+
+This file adds convenience wrappers around `pgque.set_queue_config` and `pgque.create_queue`.
+
+### pgque.create_queue (options overload)
+
+```
+pgque.create_queue(queue text, options jsonb) → integer
+```
+
+Sugar overload that calls `create_queue(queue)` and then applies each key in `options` via `set_queue_config`. Returns `1` if created, `0` if the queue already existed.
+
+<ParamField path="queue" type="text" required>
+  Queue name to create.
+</ParamField>
+
+<ParamField path="options" type="jsonb" required>
+  JSON object with zero or more recognized configuration keys.
+</ParamField>
+
+Recognized option keys:
+
+| Key | Description |
+|---|---|
+| `max_retries` | Maximum delivery attempts before a message is dead-lettered. |
+| `rotation_period` | How often the event table rotates (interval string, e.g. `"3 hours"`). |
+| `ticker_max_count` | Maximum events per tick window before a tick is forced. |
+| `ticker_max_lag` | Maximum time since last tick before a tick is forced (interval string). |
+| `ticker_idle_period` | Tick interval when the queue is idle (interval string). |
+| `ticker_paused` | `"true"` or `"false"` — whether to pause ticking on creation. |
+
+```sql
+select pgque.create_queue('orders', '{
+  "max_retries": 5,
+  "rotation_period": "6 hours",
+  "ticker_max_lag": "5 seconds"
+}'::jsonb);
+```
+
+### pgque.pause_queue
+
+```
+pgque.pause_queue(queue text) → void
+```
+
+Shortcut for `set_queue_config(queue, 'ticker_paused', 'true')`. Stops the ticker for the queue without dropping it.
+
+```sql
+select pgque.pause_queue('orders');
+```
+
+### pgque.resume_queue
+
+```
+pgque.resume_queue(queue text) → void
+```
+
+Shortcut for `set_queue_config(queue, 'ticker_paused', 'false')`. Resumes ticking after a pause.
+
+```sql
+select pgque.resume_queue('orders');
+```

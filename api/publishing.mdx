@@ -1,0 +1,199 @@
+---
+title: "Publishing events: send and send_batch"
+description: "Send individual events or batches to a PgQue queue using typed or untyped payloads. Covers all send and send_batch function overloads."
+---
+
+PgQue provides six `send` and `send_batch` function overloads for publishing events to a queue. All of them reduce to `pgque.insert_event` internally. The `jsonb` overloads validate and canonicalize the payload through Postgres before storing; the `text` overloads store bytes verbatim and are faster. The role `pgque_writer` is required for all functions on this page.
+
+<Note>
+Untyped string literals — `'{"x":1}'` without an explicit `::jsonb` cast — resolve to the `text` overload, not the `jsonb` overload. Add `::jsonb` when you want validation.
+</Note>
+
+<Note>
+Postgres `text` cannot store NUL bytes (`\x00`). If your payload is binary, encode it as base64 or hex before passing it to any `send` or `send_batch` function.
+</Note>
+
+---
+
+## pgque.send(queue, payload jsonb)
+
+```
+pgque.send(queue text, payload jsonb) → bigint
+```
+
+Inserts `payload` into `queue` with the event type set to `'default'`. The payload is validated and canonicalized by Postgres before storage. Returns the new event id (`ev_id`).
+
+<ParamField path="queue" type="text" required>
+  Name of the target queue. The queue must already exist.
+</ParamField>
+
+<ParamField path="payload" type="jsonb" required>
+  Event payload. Postgres validates JSON structure and canonicalizes key order before storage.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.send('orders', '{"order_id": 42, "total": 99.95}'::jsonb);
+```
+
+---
+
+## pgque.send(queue, payload text)
+
+```
+pgque.send(queue text, payload text) → bigint
+```
+
+Fast-path send. Stores the payload bytes verbatim — no JSON parsing or validation. Untyped string literals resolve to this overload. Returns the new event id.
+
+<ParamField path="queue" type="text" required>
+  Name of the target queue.
+</ParamField>
+
+<ParamField path="payload" type="text" required>
+  Event payload stored as-is. No NUL bytes; use base64 or hex for binary data.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+-- Untyped literal resolves to the text overload
+select pgque.send('orders', '{"order_id": 42}');
+
+-- Explicit cast to force jsonb validation
+select pgque.send('orders', '{"order_id": 42}'::jsonb);
+```
+
+---
+
+## pgque.send(queue, type, payload jsonb)
+
+```
+pgque.send(queue text, type text, payload jsonb) → bigint
+```
+
+Same as the two-argument `jsonb` overload, but with an explicit event type. The `type` string is an arbitrary tag consumers can filter on. Returns the new event id.
+
+<ParamField path="queue" type="text" required>
+  Name of the target queue.
+</ParamField>
+
+<ParamField path="type" type="text" required>
+  Event type tag, e.g. `'order.created'`. Stored in `ev_type`; available as `msg.type` on receive.
+</ParamField>
+
+<ParamField path="payload" type="jsonb" required>
+  Event payload. Validated and canonicalized by Postgres before storage.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.send('orders', 'order.created', '{"order_id": 42}'::jsonb);
+
+select pgque.send('orders', 'order.shipped',
+  '{"order_id": 42, "tracking": "1Z999AA10123456784"}'::jsonb);
+```
+
+---
+
+## pgque.send(queue, type, payload text)
+
+```
+pgque.send(queue text, type text, payload text) → bigint
+```
+
+Fast-path send with an explicit event type. Stores the payload bytes verbatim. Returns the new event id.
+
+<ParamField path="queue" type="text" required>
+  Name of the target queue.
+</ParamField>
+
+<ParamField path="type" type="text" required>
+  Event type tag stored in `ev_type`.
+</ParamField>
+
+<ParamField path="payload" type="text" required>
+  Event payload stored as-is.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.send('orders', 'order.created', '{"order_id": 42}');
+```
+
+---
+
+## pgque.send_batch(queue, type, payloads jsonb[])
+
+```
+pgque.send_batch(queue text, type text, payloads jsonb[]) → bigint[]
+```
+
+Inserts every element of `payloads` into `queue` within a single transaction. Each element is validated and canonicalized by Postgres. Returns an array of event ids in the same order as the input array.
+
+<ParamField path="queue" type="text" required>
+  Name of the target queue.
+</ParamField>
+
+<ParamField path="type" type="text" required>
+  Event type tag applied to every event in the batch.
+</ParamField>
+
+<ParamField path="payloads" type="jsonb[]" required>
+  Array of payloads. All elements are inserted in the same transaction; a failure rolls back the entire batch.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.send_batch('orders', 'order.created', array[
+  '{"order_id": 1}'::jsonb,
+  '{"order_id": 2}'::jsonb,
+  '{"order_id": 3}'::jsonb
+]);
+```
+
+---
+
+## pgque.send_batch(queue, type, payloads text[])
+
+```
+pgque.send_batch(queue text, type text, payloads text[]) → bigint[]
+```
+
+Fast-path batch send. Stores each element verbatim without JSON parsing. Returns an array of event ids in the same order as the input.
+
+<ParamField path="queue" type="text" required>
+  Name of the target queue.
+</ParamField>
+
+<ParamField path="type" type="text" required>
+  Event type tag applied to every event in the batch.
+</ParamField>
+
+<ParamField path="payloads" type="text[]" required>
+  Array of raw text payloads. No NUL bytes in any element.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.send_batch('orders', 'order.created',
+  array['{"order_id": 1}', '{"order_id": 2}', '{"order_id": 3}']);
+```
+
+---
+
+## jsonb vs text overloads
+
+| Overload | Validation | Storage | Use when |
+|---|---|---|---|
+| `jsonb` | Yes — Postgres parses and canonicalizes | Canonical JSON | You want the database to catch malformed JSON |
+| `text` | None — bytes flow through verbatim | Exact bytes sent | Performance matters, or payload is not JSON (protobuf, msgpack, XML) |
+
+<Tip>
+For JSON payloads in high-throughput paths, benchmark both overloads. The `text` fast path avoids the JSON parse cost but foregoes server-side validation.
+</Tip>

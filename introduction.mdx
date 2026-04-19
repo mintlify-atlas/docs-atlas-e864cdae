@@ -1,0 +1,99 @@
+---
+title: "PgQue: Zero-bloat Postgres queue engine"
+description: "PgQue is a pure SQL/PL/pgSQL queue for Postgres 14+. One SQL file to install, zero bloat under sustained load, native fan-out, and no C extension required."
+---
+
+PgQue is a durable event queue that lives entirely inside your Postgres database. It rebuilds the battle-tested [PgQ](https://github.com/pgq/pgq) engine — originally designed at Skype for hundreds of millions of users — in pure PL/pgSQL, so it runs on any Postgres 14+ instance, including every major managed provider.
+
+Unlike `SKIP LOCKED`-based queues that accumulate dead tuples and degrade under sustained load, PgQue uses **snapshot-based batching** and **TRUNCATE-based table rotation**. There are no dead tuples, no VACUUM pressure, and no performance decay over time.
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="bolt" href="/quickstart">
+    Send your first message in under five minutes with a working SQL example.
+  </Card>
+  <Card title="Installation" icon="download" href="/installation">
+    Install PgQue with a single SQL file. No extensions, no restarts.
+  </Card>
+  <Card title="How it works" icon="gear" href="/concepts/how-it-works">
+    Understand ticks, batches, rotation, and why PgQue avoids bloat.
+  </Card>
+  <Card title="API Reference" icon="code" href="/api/publishing">
+    Full function signatures, return types, and role grants.
+  </Card>
+</CardGroup>
+
+## Why PgQue
+
+Most Postgres queue implementations use `SELECT ... FOR UPDATE SKIP LOCKED` plus `DELETE` or `UPDATE` to claim jobs. This works in demos and then accumulates dead tuples, stresses autovacuum, and causes documented production failures at scale.
+
+PgQue takes a different approach inherited from PgQ (Skype, 2006):
+
+- **Zero event-table bloat** — TRUNCATE rotation removes entire tables rather than row-by-row deletion. No dead tuples by construction.
+- **Stable under sustained load** — throughput does not degrade over hours or days of continuous operation.
+- **Native fan-out** — every consumer gets every event through its own independent cursor. No data duplication, no competing-consumer race conditions.
+- **Real Postgres guarantees** — ACID transactions, WAL durability, replication, and SQL introspection all apply.
+- **Any Postgres 14+** — no C extension, no `shared_preload_libraries`, no provider approval. Works on RDS, Aurora, Cloud SQL, AlloyDB, Supabase, Neon, and self-managed Postgres.
+
+## Quick example
+
+```sql
+-- Create queue and subscribe a consumer
+select pgque.create_queue('orders');
+select pgque.subscribe('orders', 'processor');
+
+-- Send a message
+select pgque.send('orders', '{"order_id": 42}'::jsonb);
+
+-- Advance the queue (pg_cron does this automatically in production)
+select pgque.force_tick('orders');
+select pgque.ticker();
+
+-- Receive and acknowledge
+select * from pgque.receive('orders', 'processor', 100);
+select pgque.ack(:batch_id);
+```
+
+## Key concepts
+
+<CardGroup cols={2}>
+  <Card title="Snapshot-based batching" icon="layer-group" href="/concepts/how-it-works">
+    Events are grouped into batches between tick boundaries, not claimed row by row.
+  </Card>
+  <Card title="Latency trade-offs" icon="clock" href="/concepts/latency-tradeoffs">
+    PgQue targets stability over sub-millisecond latency. Understand the trade-off before choosing.
+  </Card>
+  <Card title="Fan-out patterns" icon="share-nodes" href="/guides/fan-out">
+    Multiple independent consumers each receive every event — closer to Kafka topics than job queues.
+  </Card>
+  <Card title="Retry and DLQ" icon="rotate" href="/guides/retry-and-dlq">
+    Configurable retry budgets with automatic dead letter routing when retries are exhausted.
+  </Card>
+</CardGroup>
+
+## Comparison with other queues
+
+| Feature | PgQue | PGMQ | River | pg-boss |
+|---|---|---|---|---|
+| Zero bloat under sustained load | ✅ | ❌ | ❌ | ❌ |
+| No external daemon | ✅ | ✅ | ❌ | ❌ |
+| Pure SQL install | ✅ | ✅ | ✅ | ✅ |
+| Native fan-out | ✅ | ❌ | ❌ | ⚠️ |
+| Built-in DLQ | ✅ | ⚠️ | ⚠️ | ✅ |
+
+See the [full comparison](/concepts/comparison) for details and usage guidance.
+
+## Client libraries
+
+PgQue is SQL-first — any Postgres driver works. Example client libraries for **Python**, **Go**, and **TypeScript** are available to demonstrate integration patterns.
+
+<CardGroup cols={3}>
+  <Card title="Python" icon="python" href="/clients/python">
+    psycopg 3 client with decorator-based consumer API
+  </Card>
+  <Card title="Go" icon="golang" href="/clients/go">
+    pgx/v5 client with handler-based consumer
+  </Card>
+  <Card title="TypeScript" icon="js" href="/clients/typescript">
+    node-postgres client for Node.js applications
+  </Card>
+</CardGroup>

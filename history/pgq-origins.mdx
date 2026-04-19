@@ -1,0 +1,85 @@
+---
+title: "PgQ origins: from Skype to managed Postgres"
+description: "PgQue inherits its engine from PgQ, a battle-tested queue built at Skype in 2006. Learn the lineage and why managed Postgres required a repackage."
+---
+
+PgQue is not a new queue engine — it is a repackaging of PgQ, a battle-tested architecture that ran messaging for hundreds of millions of users at Skype. Understanding where PgQue comes from explains why it behaves differently from most Postgres queues and why it required a rewrite to run on managed Postgres providers.
+
+## Timeline
+
+<Steps>
+  <Step title="2006 — PgQ starts at Skype">
+    PgQ was designed internally at Skype to handle high-throughput messaging on large self-managed Postgres deployments. The design was inspired by [Slony](https://www.slony.info/), borrowing the snapshot-based event log and independent consumer cursor model.
+  </Step>
+  <Step title="2007 — Open-sourced as Skytools">
+    PgQ was released as part of Skytools, Skype's open-source Postgres toolset. Its first real-world application was Londiste, a Postgres logical replication tool built on top of the PgQ event log.
+  </Step>
+  <Step title="2009 — Skytools 3: cascading and cooperative consumers">
+    Skytools 3 added cascading queues and cooperative consumers — multiple workers sharing a consumer cursor. Marko Kreen and Martin Pihlak presented the architecture at PgCon 2009 ([slides](https://www.pgcon.org/2009/schedule/attachments/91_pgq.pdf), [event](https://www.pgcon.org/2009/schedule/events/138.en.html)). That talk remains the clearest explanation of the batch/tick/rotation model that PgQue still uses today.
+  </Step>
+  <Step title="2026 — PgQue: single-file repackage for managed Postgres">
+    PgQue rebuilds the PgQ engine in pure PL/pgSQL, removing the C extension and external daemon requirements. A single SQL file installs the complete queue on any Postgres 14+ instance, including every major managed provider.
+  </Step>
+</Steps>
+
+## Lineage
+
+The direct chain from Skype's internal tooling to PgQue:
+
+**PgQ (Skype, ISC)** → **Skytools 2/3** → **[github.com/pgq/pgq](https://github.com/pgq/pgq)** → **PgQue (Apache-2.0, PG14+)**
+
+Skype ran hundreds of queues on PgQ in production over more than a decade. PgQue inherits that engine rather than reinventing it.
+
+## Why PgQ needed repackaging
+
+Standard PgQ depends on two components unavailable on managed Postgres providers:
+
+- **A C extension (`pgq`)** — requires superuser access and `shared_preload_libraries`, and must be pre-approved and pre-installed by the provider. RDS, Aurora, Cloud SQL, AlloyDB, Supabase, and Neon do not ship it.
+- **An external daemon (`pgqd`)** — a sidecar process that drives ticking, rotation, and maintenance. Managed providers do not allow external sidecar processes that connect to your database with elevated privileges.
+
+Both constraints block PgQ from running in any managed Postgres environment where most teams operate today.
+
+<Note>
+  `pg_cron` is available on most managed Postgres providers. PgQue uses it as the replacement for `pgqd` — calling `pgque.ticker()` and `pgque.maint()` on a schedule rather than running a separate daemon.
+</Note>
+
+## What PgQue changes
+
+PgQue makes the following changes to bring PgQ to managed Postgres:
+
+- **Pure PL/pgSQL rewrite** — the ~4,028 lines of PgQ PL/pgSQL are mechanically transformed to remove all C extension calls. No compiled code, no `.control` file, no `shared_preload_libraries`.
+- **Schema rename** — all objects move from the `pgq` schema to `pgque`, avoiding conflicts with any existing PgQ installation.
+- **PG14+ modernizations** — replaces deprecated APIs: `txid_current()` → `pg_current_xact_id()`, `txid_snapshot` → `pg_snapshot`, `xid` → `xid8`.
+- **pg_cron integration** — `pgque.start()` creates the ticker and maintenance jobs in pg_cron, replacing the `pgqd` daemon.
+- **Security hardening** — all `SECURITY DEFINER` functions pin `search_path` to `pgque, pg_catalog`. Role hierarchy (`pgque_admin` > `pgque_writer` > `pgque_reader`) replaces PgQ's flat permission model.
+- **Single-file install** — `\i pgque.sql` installs the complete schema in one transaction. No package manager, no extension catalog, no provider approval.
+
+<Info>
+  The batch/tick/rotation logic itself is not changed. The PgQ engine is treated as proven and sacred — PgQue's repackaging is mechanical, not architectural.
+</Info>
+
+## Attribution
+
+| Component | License | Copyright |
+|---|---|---|
+| PgQ | ISC | Marko Kreen / Skype Technologies OU |
+| PgQue | Apache-2.0 | 2026 Nikolay Samokhvalov |
+
+PgQue includes code derived from PgQ. The PgQ copyright notice is preserved in all source file headers and in the `NOTICE` file at the repository root.
+
+## Why the original architecture still matters
+
+The PgQ design has a 20-year production track record at a company that required extreme reliability. The snapshot-based batching and TRUNCATE-based rotation that PgQue inherits are not theoretical — they were the solution to real production problems with row-locking queue designs at scale.
+
+`SKIP LOCKED`-based queues (PGMQ, River, pg-boss, Oban) create dead tuples on every claim and delete. Under sustained load this produces VACUUM pressure, index bloat, and documented death spirals. PgQ's architecture avoids the problem entirely: events accumulate in a current table, and rotation TRUNCATES the old table wholesale. No dead tuples, no VACUUM required on the hot path.
+
+PgQue brings that proven design to the infrastructure where most teams work today.
+
+<CardGroup cols={2}>
+  <Card title="Architecture: two-layer design" icon="layer-group" href="/history/architecture">
+    How pgque-core and pgque-api are separated, and what each layer does.
+  </Card>
+  <Card title="How PgQue works" icon="gear" href="/concepts/how-it-works">
+    Ticks, batches, rotation, and snapshot isolation explained.
+  </Card>
+</CardGroup>

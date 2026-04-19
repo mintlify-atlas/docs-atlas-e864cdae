@@ -1,0 +1,129 @@
+{
+  "projectType": "data-platform",
+  "projectName": "PgQue",
+  "projectDescription": "Zero-bloat Postgres queue engine — pure SQL/PL/pgSQL, single-file install, snapshot-based batching with TRUNCATE rotation for stable high-throughput event streaming on any Postgres 14+ including managed providers.",
+  "theme": "aspen",
+  "primaryColor": "#355a7d",
+  "lightColor": "#94b5c4",
+  "darkColor": "#dae1e4",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "installation"
+            ]
+          },
+          {
+            "group": "Concepts",
+            "pages": [
+              "concepts/how-it-works",
+              "concepts/latency-tradeoffs",
+              "concepts/comparison"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/fan-out",
+              "guides/retry-and-dlq",
+              "guides/exactly-once",
+              "guides/monitoring",
+              "guides/pg-cron-setup"
+            ]
+          },
+          {
+            "group": "History",
+            "pages": [
+              "history/pgq-origins",
+              "history/architecture"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core API",
+            "pages": [
+              "api/publishing",
+              "api/consuming",
+              "api/queue-management",
+              "api/lifecycle",
+              "api/observability",
+              "api/dead-letter-queue"
+            ]
+          },
+          {
+            "group": "Advanced",
+            "pages": [
+              "api/pgq-primitives",
+              "api/trigger-helpers",
+              "api/roles-and-grants",
+              "api/experimental"
+            ]
+          },
+          {
+            "group": "Client Libraries",
+            "pages": [
+              "clients/overview",
+              "clients/python",
+              "clients/go",
+              "clients/typescript"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Zero event-table bloat by design — TRUNCATE rotation, no dead tuples, no VACUUM pressure",
+    "Snapshot-based batch isolation — stable throughput under sustained load",
+    "Native fan-out — independent per-consumer cursors on a shared event log, no data duplication",
+    "Single SQL file install — no C extension, no shared_preload_libraries, works on RDS, Aurora, Cloud SQL, AlloyDB, Supabase, Neon",
+    "Built-in retry with configurable backoff and dead letter queue routing",
+    "pg_cron integration for automated ticking and maintenance, or bring your own scheduler",
+    "Three-role security model: pgque_reader, pgque_writer, pgque_admin",
+    "Language-agnostic SQL API with client libraries for Python, Go, and TypeScript"
+  ],
+  "publicApiSurface": [
+    "pgque.send(queue, payload) → bigint",
+    "pgque.send(queue, type, payload) → bigint",
+    "pgque.send_batch(queue, type, payloads) → bigint[]",
+    "pgque.subscribe(queue, consumer) → integer",
+    "pgque.unsubscribe(queue, consumer) → integer",
+    "pgque.receive(queue, consumer, max_return) → setof pgque.message",
+    "pgque.ack(batch_id) → integer",
+    "pgque.nack(batch_id, msg, retry_after, reason) → integer",
+    "pgque.create_queue(queue) → integer",
+    "pgque.drop_queue(queue) → integer",
+    "pgque.set_queue_config(queue, param, value) → integer",
+    "pgque.start() → void",
+    "pgque.stop() → void",
+    "pgque.status() → table",
+    "pgque.ticker() → bigint",
+    "pgque.force_tick(queue) → bigint",
+    "pgque.maint() → integer",
+    "pgque.get_queue_info() → setof record",
+    "pgque.get_consumer_info() → setof record",
+    "pgque.get_batch_info(batch_id) → record",
+    "pgque.dlq_inspect(queue) → setof pgque.dead_letter",
+    "pgque.dlq_replay(dead_letter_id) → bigint",
+    "pgque.dlq_replay_all(queue) → integer",
+    "pgque.dlq_purge(queue, older_than) → integer",
+    "pgque.insert_event(queue_name, ev_type, ev_data) → bigint",
+    "pgque.next_batch(queue_name, consumer_name) → bigint",
+    "pgque.get_batch_events(batch_id) → setof record",
+    "pgque.finish_batch(batch_id) → integer",
+    "pgque.event_retry(batch_id, event_id, retry_time) → integer",
+    "pgque.jsontriga() → trigger",
+    "pgque.logutriga() → trigger",
+    "pgque.sqltriga() → trigger"
+  ]
+}

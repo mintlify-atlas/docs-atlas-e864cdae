@@ -1,0 +1,124 @@
+---
+title: "Exactly-once processing with transactional ack"
+description: "PgQue delivers at-least-once by default. Wrap receive, your writes, and ack in one Postgres transaction to achieve exactly-once processing."
+---
+
+PgQue delivers events at-least-once by default. If a consumer crashes after `receive` but before `ack`, the batch is re-delivered on the next `receive` call. For many workloads that is acceptable, but when duplicate processing would cause incorrect results — charging a customer twice, inserting duplicate records, sending duplicate notifications — you need exactly-once semantics.
+
+## Same-database exactly-once
+
+When the destination of your writes is the same Postgres database that hosts PgQue, you can achieve exactly-once processing by wrapping `receive`, your application writes, and `ack` in a single transaction. Because Postgres is ACID, either all three steps commit or none do.
+
+```sql
+begin;
+  -- Receive into a temp table so you can reference batch_id and payload
+  create temp table msgs as
+    select * from pgque.receive('orders', 'processor', 100);
+
+  -- Write to your application table in the same transaction
+  insert into processed_orders (order_id, status)
+  select (payload::jsonb->>'order_id')::int, 'done'
+  from msgs;
+
+  -- Ack advances the consumer cursor — committed atomically with the insert
+  select pgque.ack((select distinct batch_id from msgs limit 1));
+commit;
+```
+
+Every row returned by `pgque.receive` shares the same `batch_id`, so `select distinct batch_id from msgs limit 1` is safe. In a PL/pgSQL block, `select batch_id into v_batch_id from msgs limit 1` is equivalent.
+
+<Note>
+The temp table is created inside the transaction. If the transaction rolls back, the temp table and all writes are rolled back together. The consumer cursor stays at the same position and the batch is re-delivered on the next `receive` call.
+</Note>
+
+## What happens on rollback
+
+If the transaction is rolled back — due to an exception, explicit `ROLLBACK`, or a connection drop — `ack` is never committed. The consumer's `last_tick` pointer does not advance. The next call to `receive` for the same consumer returns the same batch again. This is the at-least-once guarantee that enables exactly-once when combined with a transaction.
+
+```sql
+begin;
+  create temp table msgs as
+    select * from pgque.receive('orders', 'processor', 100);
+
+  -- If this insert fails and raises, the whole transaction rolls back.
+  -- The consumer stays at the same position and will re-deliver this batch.
+  insert into processed_orders (order_id, status)
+  select (payload::jsonb->>'order_id')::int, 'done'
+  from msgs;
+
+  select pgque.ack((select distinct batch_id from msgs limit 1));
+commit;
+-- On rollback: ack is not committed, batch is re-delivered.
+```
+
+## Cross-database exactly-once
+
+When PgQue lives in one Postgres database and the destination system is a different database, a different service, or an external API, there is no shared transaction boundary. In that case, exactly-once requires an idempotency check on the destination side.
+
+The recommended pattern:
+
+1. Use `ev_id` (available as `msg_id` in `pgque.message`) or `batch_id` as an idempotency key.
+2. On the destination, store a record of processed event or batch ids.
+3. Before processing, check whether the id has already been handled and skip if so.
+
+```sql
+-- Pattern: idempotency table on the destination
+create table if not exists processed_event_ids (
+    ev_id      bigint primary key,
+    processed_at timestamptz default now()
+);
+
+-- In your consumer loop (conceptual):
+begin;
+  create temp table msgs as
+    select * from pgque.receive('orders', 'processor', 100);
+
+  -- Insert only events not already processed
+  insert into processed_orders (order_id, ev_id, status)
+  select (payload::jsonb->>'order_id')::int, msg_id, 'done'
+  from msgs
+  where msg_id not in (select ev_id from processed_event_ids);
+
+  -- Record the processed ids
+  insert into processed_event_ids (ev_id)
+  select msg_id from msgs
+  on conflict (ev_id) do nothing;
+
+  select pgque.ack((select distinct batch_id from msgs limit 1));
+commit;
+```
+
+<Note>
+PgQue does not yet ship a built-in cross-database idempotency helper. The `msg_id` / `batch_id` fields are the intended keys for application-level deduplication.
+</Note>
+
+## Idempotency key reference
+
+The `pgque.message` composite exposes two fields useful as idempotency keys:
+
+| Field | Type | Notes |
+|---|---|---|
+| `msg_id` | `bigint` | The original event id (`ev_id`). Unique per queue, monotonically increasing within a rotation window. Best key for event-level deduplication. |
+| `batch_id` | `bigint` | Shared by all events in the same batch. Use when your writes are batch-scoped and a single insert covers the entire batch. |
+
+Both values survive retry delivery — a retried event keeps its original `msg_id`, so idempotency checks based on `msg_id` correctly skip duplicates on retry.
+
+## Summary
+
+<Tabs>
+  <Tab title="Same-database (transactional)">
+    Wrap `receive` + writes + `ack` in one `BEGIN`/`COMMIT`. Rollback automatically re-delivers the batch. No application-level deduplication needed.
+  </Tab>
+  <Tab title="Cross-database (idempotency key)">
+    Store processed `msg_id` values on the destination. Check before writing. Use `on conflict do nothing` or equivalent. `ack` still advances the cursor after processing.
+  </Tab>
+</Tabs>
+
+<CardGroup cols={2}>
+  <Card title="Retry and dead letter queue" icon="arrows-rotate" href="/guides/retry-and-dlq">
+    Handle consumer failures with nack, backoff, and DLQ routing.
+  </Card>
+  <Card title="Fan-out with multiple consumers" icon="share-nodes" href="/guides/fan-out">
+    Deliver the same event to multiple independent consumers.
+  </Card>
+</CardGroup>

@@ -1,0 +1,178 @@
+---
+title: "Trigger helpers for change-data-capture pipelines"
+description: "Attach jsontriga, logutriga, or sqltriga to any Postgres table to enqueue a PgQue event on every INSERT, UPDATE, or DELETE for CDC pipelines and audit logging."
+---
+
+PgQue ships three trigger helper functions inherited from PgQ. Each one fires as a row-level trigger and enqueues an event into a named queue for every `INSERT`, `UPDATE`, or `DELETE` on the attached table. The event payload format differs between the three helpers: JSON, URL-encoded key-value pairs, or ready-to-apply SQL. All three are granted to PUBLIC and defined in `sql/pgque.sql`.
+
+Common use cases include change-data-capture (CDC) pipelines, audit logging, and replication-like fan-out — where downstream consumers subscribe to queue events rather than tailing WAL or polling the source table directly.
+
+---
+
+## Attaching a trigger
+
+The general pattern for any of the three helpers is the same:
+
+```sql
+create trigger <trigger_name>
+  after insert or update or delete
+  on <schema>.<table>
+  for each row
+  execute procedure pgque.<helper_name>('<queue_name>' [, <args>...]);
+```
+
+All three functions return `trigger` and accept the queue name as the first trigger argument. Additional optional arguments customize their behavior.
+
+---
+
+## pgque.jsontriga
+
+```
+pgque.jsontriga() → trigger
+```
+
+Emits the changed row as a JSON blob. On `INSERT` and `UPDATE`, `ev_data` contains the new row as a JSON object. On `DELETE`, `ev_data` contains the old row. `ev_extra1` is always set to the fully-qualified table name (e.g. `public.orders`).
+
+**Grant:** PUBLIC (default)
+
+### Optional trigger arguments
+
+| Argument | Description |
+|---|---|
+| `SKIP` | Return `NULL` from the trigger (suppress the DML operation). |
+| `backup` | Include the old row in `ev_extra2` on `UPDATE`. |
+| `ignore=col1,col2` | Skip events when only the listed columns changed. |
+| `pkey=col1,col2` | Override which columns form the primary key for `ev_type`. |
+| `when=expression` | SQL expression; the event is only enqueued when it evaluates to true. |
+| `ev_type=expression` | Override the event type string. Default is `I`, `U`, or `D`. |
+| `ev_extra1=expression` | Override `ev_extra1` (default is the qualified table name). |
+| `ev_extra2=expression` | Set `ev_extra2` to an expression. |
+| `ev_extra3=expression` | Set `ev_extra3` to an expression. |
+| `ev_extra4=expression` | Set `ev_extra4` to an expression. |
+
+### Example
+
+```sql
+-- Enqueue every change to the orders table as a JSON event
+create trigger orders_cdc
+  after insert or update or delete
+  on public.orders
+  for each row
+  execute procedure pgque.jsontriga('order-events');
+```
+
+```sql
+-- Enqueue only inserts; ignore updated_at noise; backup old row on update
+create trigger orders_cdc
+  after insert or update or delete
+  on public.orders
+  for each row
+  execute procedure pgque.jsontriga(
+    'order-events',
+    'backup',
+    'ignore=updated_at,last_seen_at'
+  );
+```
+
+A consumer receives events like this:
+
+```sql
+select ev_type, ev_data::jsonb, ev_extra1
+from pgque.get_batch_events(:batch_id);
+
+-- ev_type  | ev_data                             | ev_extra1
+-- ---------+-------------------------------------+---------------
+-- I        | {"order_id": 42, "total": 99.95}    | public.orders
+-- U        | {"order_id": 42, "total": 129.00}   | public.orders
+```
+
+---
+
+## pgque.logutriga
+
+```
+pgque.logutriga() → trigger
+```
+
+Emits the changed row as URL-encoded key-value pairs (`key1=v1&key2=v2`). `ev_extra1` is the fully-qualified table name. The format is compatible with the original PgQ `logutriga` output, which is useful for legacy pipelines that already parse that format.
+
+**Grant:** PUBLIC (default)
+
+### Example
+
+```sql
+create trigger users_audit
+  after insert or update or delete
+  on public.users
+  for each row
+  execute procedure pgque.logutriga('user-audit');
+```
+
+An event payload looks like:
+
+```
+user_id=123&email=alice%40example.com&status=active
+```
+
+<Note>
+`logutriga` accepts the same optional arguments as `jsontriga` (`backup`, `ignore=`, `pkey=`, `when=`, `ev_type=`, `ev_extra1..4=`).
+</Note>
+
+---
+
+## pgque.sqltriga
+
+```
+pgque.sqltriga() → trigger
+```
+
+Emits the changed row as a ready-to-apply SQL statement in `ev_data`. The generated statements are:
+
+- `INSERT INTO <table>(<cols>) VALUES(<values>)` for `INSERT`
+- `UPDATE <table> SET <col>=<val>, … WHERE <pkey>` for `UPDATE`
+- `DELETE FROM <table> WHERE <pkey>` for `DELETE`
+
+This is useful for replication-like fan-out where a downstream consumer can apply the SQL verbatim to a replica or shadow database.
+
+**Grant:** PUBLIC (default)
+
+### Example
+
+```sql
+create trigger inventory_replicate
+  after insert or update or delete
+  on public.inventory
+  for each row
+  execute procedure pgque.sqltriga('inventory-replication');
+```
+
+A consumer reads and applies the event:
+
+```sql
+-- Retrieve the SQL statement
+select ev_data
+from pgque.get_batch_events(:batch_id);
+
+-- ev_data
+-- -------------------------------------------------------------------
+-- INSERT INTO public.inventory(sku, qty) VALUES('ABC-123', 50)
+-- UPDATE public.inventory SET qty=45 WHERE sku='ABC-123'
+```
+
+<Warning>
+The SQL statements generated by `sqltriga` are not parameterized — they embed literal values directly. Apply them only to trusted target databases under controlled conditions.
+</Warning>
+
+---
+
+## Choosing the right helper
+
+| Helper | `ev_data` format | Use when |
+|---|---|---|
+| `jsontriga` | JSON object | You want structured data that consumers parse as JSON |
+| `logutriga` | URL-encoded key-value pairs | You are integrating with a legacy PgQ pipeline |
+| `sqltriga` | SQL `INSERT` / `UPDATE` / `DELETE` | You want to apply changes directly to another database |
+
+<Tip>
+For new CDC pipelines, prefer `jsontriga`. It produces structured JSON that any modern language can decode, and it supports the full set of optional arguments for fine-grained event filtering.
+</Tip>

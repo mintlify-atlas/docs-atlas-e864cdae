@@ -1,0 +1,148 @@
+---
+title: "Fan-out with multiple independent consumers"
+description: "Send one event in PgQue and deliver it to every subscriber independently. No data duplication, atomic batch boundaries, and late-subscriber catch-up."
+---
+
+PgQue delivers every event to every registered consumer through independent per-consumer cursors on a shared event log. This page explains how that fan-out model works, how it differs from competing-consumer queues, and how to set it up correctly.
+
+## Fan-out vs. competing consumers
+
+Most Postgres queue libraries use `SELECT ... FOR UPDATE SKIP LOCKED` to claim jobs. Each event goes to exactly one worker — that is the competing-consumer model. It is the right choice for task dispatch where you want one handler per job.
+
+PgQue's model is closer to a Kafka topic. Every registered consumer maintains its own cursor on a shared event log. When a producer sends an event, every consumer sees it independently — there is no assignment, no lock, and no duplication in the event table. The pattern is called fan-out: one event, many consumers.
+
+Use cases that benefit from fan-out:
+
+- Notifying multiple downstream services from a single `order.created` event (audit log, email sender, analytics pipeline).
+- Running A/B variants of the same processing logic in parallel.
+- Adding a new consumer to an existing queue without changing producer code.
+
+## Subscribe before producing
+
+<Warning>
+New consumers start from the latest tick at the time of `subscribe`. If you subscribe after events have already been sent, those earlier events will not be delivered to the new consumer.
+</Warning>
+
+Register all consumers before sending any events that must reach them. `pgque.subscribe` is idempotent — calling it twice for the same `(queue, consumer)` pair is safe.
+
+## Full example: three consumers, one event
+
+```sql
+-- 1. Create the queue
+select pgque.create_queue('orders');
+
+-- 2. Register all three consumers before producing
+select pgque.subscribe('orders', 'audit_logger');
+select pgque.subscribe('orders', 'notification_sender');
+select pgque.subscribe('orders', 'analytics_pipeline');
+
+-- 3. Send one event
+select pgque.send('orders', 'order.created', '{"order_id": 1}'::jsonb);
+
+-- 4. Advance the queue (in production, pg_cron calls ticker() every second)
+select pgque.force_tick('orders');
+select pgque.ticker();
+
+-- 5. Each consumer receives the same event through its own cursor
+select * from pgque.receive('orders', 'audit_logger', 100);
+select * from pgque.receive('orders', 'notification_sender', 100);
+select * from pgque.receive('orders', 'analytics_pipeline', 100);
+```
+
+Each `receive` call returns the same `order.created` event with the same `payload`. The consumers share one copy of the event in storage — there is no per-subscriber duplication at the producer side.
+
+Each consumer must `ack` its own batch to advance its cursor:
+
+```sql
+-- ack each consumer's batch independently
+select pgque.ack(:audit_logger_batch_id);
+select pgque.ack(:notification_sender_batch_id);
+select pgque.ack(:analytics_pipeline_batch_id);
+```
+
+## How independent cursors work
+
+PgQue inherits the cursor model from PgQ. Each subscription stores a `last_tick` pointer. When a consumer calls `receive`, PgQue opens the next batch — the set of events between the consumer's `last_tick` and the current tick — independently for that consumer. `ack` advances `last_tick`.
+
+Key properties:
+
+- **No data duplication.** All consumers read from the same event tables. Nothing is copied per subscriber.
+- **Atomic batch boundaries.** A batch is always the full set of events between two ticks. A consumer either sees all events in a tick interval or none — there is no partial delivery.
+- **Independent failure isolation.** If `analytics_pipeline` crashes and stops acking, `audit_logger` and `notification_sender` keep making progress. Each consumer's cursor is independent.
+
+## Late-subscriber catch-up
+
+By default, `pgque.subscribe` starts a new consumer at the latest tick, so it will not see past events. To register a consumer at a historical tick position — for example, to replay events from a specific point in time — use the low-level primitive directly:
+
+```sql
+-- Register at a specific historical tick id
+select pgque.register_consumer_at('orders', 'replay_consumer', 1200);
+```
+
+`register_consumer_at` raises if the requested tick is not found (events may have rotated out). Check `get_queue_info` for the oldest available tick before registering at a historical position.
+
+## When to use fan-out vs. competing consumers
+
+<Tabs>
+  <Tab title="Use fan-out (PgQue)">
+    - Multiple services must react to the same event.
+    - You need an audit trail alongside primary processing.
+    - Consumers are logically distinct pipelines, not identical workers.
+    - You want Kafka-like topic semantics inside Postgres.
+  </Tab>
+  <Tab title="Use competing consumers (SKIP LOCKED)">
+    - Work items should be processed exactly once by one worker.
+    - You need horizontal scaling of identical workers.
+    - Per-job priority or scheduling is required.
+    - Latency must be in single-digit milliseconds.
+  </Tab>
+</Tabs>
+
+## Filtering by event type
+
+PgQue's `pgque.message` composite includes a `type` field populated from the second argument to `pgque.send`. Consumers can filter on it to handle only the event types they care about.
+
+```sql
+-- Send events with explicit types
+select pgque.send('orders', 'order.created',  '{"order_id": 1}'::jsonb);
+select pgque.send('orders', 'order.shipped',  '{"order_id": 1, "tracking": "1Z999AA10123456784"}'::jsonb);
+select pgque.send('orders', 'order.cancelled','{"order_id": 2}'::jsonb);
+
+select pgque.force_tick('orders');
+select pgque.ticker();
+
+-- Receive and filter in SQL
+select * from pgque.receive('orders', 'notification_sender', 100)
+where type = 'order.shipped';
+```
+
+<Note>
+You must still `ack` the full batch even if you filtered and only processed a subset of messages. The batch boundary is set by the tick, not by which events you acted on.
+</Note>
+
+Alternatively, receive the full batch into a temp table and route by type in your handler:
+
+```sql
+begin;
+  create temp table msgs as
+    select * from pgque.receive('orders', 'notification_sender', 100);
+
+  -- handle shipped events
+  insert into outbound_notifications (order_id, tracking)
+  select (payload::jsonb->>'order_id')::int,
+         payload::jsonb->>'tracking'
+  from msgs
+  where type = 'order.shipped';
+
+  select pgque.ack((select distinct batch_id from msgs limit 1));
+commit;
+```
+
+<CardGroup cols={2}>
+  <Card title="Retry and dead letter queue" icon="arrows-rotate" href="/guides/retry-and-dlq">
+    Handle consumer failures with nack, backoff, and DLQ routing.
+  </Card>
+  <Card title="Exactly-once processing" icon="check-double" href="/guides/exactly-once">
+    Wrap receive, writes, and ack in one transaction for exactly-once semantics.
+  </Card>
+</CardGroup>

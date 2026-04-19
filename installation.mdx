@@ -1,0 +1,180 @@
+---
+title: "Install PgQue on any Postgres 14+"
+description: "Run one SQL file to install PgQue on any managed or self-hosted Postgres. Covers pg_cron setup, roles, cross-database ticking, and uninstall."
+---
+
+PgQue installs as a single SQL file — no C extension, no `shared_preload_libraries` entry, no provider approval, no restart. The install creates the `pgque` schema, three roles, and every function in the default API. The only external dependency is something that calls `pgque.ticker()` on a regular schedule; `pg_cron` is the recommended choice and is pre-installed or one command away on every major managed Postgres provider.
+
+## Requirements
+
+- **Postgres 14 or newer** — including RDS, Aurora, Cloud SQL, AlloyDB, Supabase, Neon, Crunchy Bridge, and self-managed instances
+- **A ticker** — something that calls `pgque.ticker()` every second. `pg_cron` is recommended. An external scheduler (system `cron`, systemd, or a worker loop in your application) also works.
+
+<Warning>
+  PgQue does not deliver messages without a working ticker. Enqueueing still works, but consumers see nothing new because no batch boundaries are created. If you skip the ticker setup, complete it before sending traffic to any queue.
+</Warning>
+
+## Install the schema
+
+Run the install inside a transaction so a partial failure leaves no half-built schema behind.
+
+<CodeGroup>
+
+```sql psql session
+begin;
+\i sql/pgque.sql
+commit;
+```
+
+```bash shell (single-transaction)
+PAGER=cat psql --no-psqlrc --single-transaction -d mydb -f sql/pgque.sql
+```
+
+</CodeGroup>
+
+Verify the install:
+
+```sql
+select pgque.version();
+```
+
+## Start the automated ticker with pg_cron
+
+With `pg_cron` available in the same database as PgQue, one call schedules the ticker and maintenance jobs:
+
+```sql
+select pgque.start();
+```
+
+This creates four `pg_cron` jobs:
+
+| Job name | Schedule | Purpose |
+|---|---|---|
+| `pgque_ticker` | every 1 s | issues ticks for all unpaused queues |
+| `pgque_retry_events` | every 30 s | moves nack'd events back into the main stream |
+| `pgque_maint` | every 30 s | rotation step 1 and vacuum of expired tables |
+| `pgque_rotate_step2` | every 10 s | rotation step 2 (runs in its own transaction) |
+
+`start()` is idempotent — it calls `stop()` first, so re-running it is safe.
+
+Confirm the jobs are scheduled:
+
+```sql
+select * from pgque.status();
+```
+
+```
+ component   | status    | detail
+-------------+-----------+-------------------------------------------
+ postgresql  | info      | PostgreSQL 17.2 on ...
+ pgque       | info      | 1.0.0-dev
+ pg_cron     | info      | pg_cron 1.6.4
+ ticker      | scheduled | job_id 1, schedule: 1 second
+ maintenance | scheduled | job_id 2, schedule: 30 seconds
+ queues      | info      | 0 queues configured
+ consumers   | info      | 0 active subscriptions
+```
+
+## pg_cron in a different database
+
+`pg_cron` runs jobs in one designated database (`cron.database_name`, typically `postgres`). If your PgQue schema lives in a different database, use the [cross-database pattern](https://github.com/citusdata/pg_cron#creating-a-cron-job-in-a-different-database) to call `pgque.ticker()` and `pgque.maint()` across databases:
+
+```sql
+-- run in the pg_cron host database (typically postgres)
+select cron.schedule_in_database(
+  'pgque_ticker',
+  '1 seconds',
+  'select pgque.ticker()',
+  'mydb'        -- the database where PgQue is installed
+);
+
+select cron.schedule_in_database(
+  'pgque_maint',
+  '30 seconds',
+  'select pgque.maint()',
+  'mydb'
+);
+```
+
+<Note>
+  A future release of `pgque.start()` will detect the cross-database case and emit the correct `cron.schedule_in_database` calls automatically.
+</Note>
+
+## pg_cron log hygiene
+
+`pg_cron` logs every job execution to `cron.job_run_details`. At the one-second ticker cadence, that table grows by roughly 3,600 rows per hour from PgQue alone, with no built-in purge.
+
+**Option 1: disable successful-run logging globally.**
+
+```sql
+alter system set cron.log_run = off;
+```
+
+This requires a Postgres restart. Errors from failed jobs still appear in the server log via `cron.log_min_messages` (default `WARNING`).
+
+**Option 2: schedule a periodic purge** (use this if other `pg_cron` jobs on the instance need their run history).
+
+```sql
+select cron.schedule(
+  'pgque_purge_cron_log',
+  '0 * * * *',
+  $$delete from cron.job_run_details where end_time < now() - interval '1 day'$$
+);
+```
+
+<Tip>
+  If you have no reason to keep `pg_cron` run history, `alter system set cron.log_run = off` is the simpler option — it eliminates the overhead entirely.
+</Tip>
+
+## Running without pg_cron
+
+PgQue installs and works without `pg_cron`. Drive the ticker from your application or an external scheduler instead:
+
+```bash
+# call every 1 second
+PAGER=cat psql --no-psqlrc -c "select pgque.ticker()"
+
+# call every 30 seconds
+PAGER=cat psql --no-psqlrc -c "select pgque.maint()"
+```
+
+Any mechanism that calls these functions on the right cadence works: system `cron`, a `systemd` timer, a `time.Ticker` in Go, `setInterval` in Node.js, or a background thread in Python.
+
+## Roles and grants
+
+The install creates three roles with inheritance (`pgque_admin` > `pgque_writer` > `pgque_reader`). Application users do not need superuser — grant them whichever role matches their access pattern.
+
+| Role | Purpose | Access |
+|---|---|---|
+| `pgque_reader` | Dashboards, metrics, debugging | `get_queue_info`, `get_consumer_info`, `get_batch_info`, `version`, `select` on all tables |
+| `pgque_writer` | Producers and consumers (most apps) | inherits `pgque_reader` plus `send`, `send_batch`, `subscribe`, `unsubscribe`, `receive`, `ack`, `nack`, and the underlying PgQ primitives |
+| `pgque_admin` | Operators, migrations | inherits `pgque_writer` plus full schema, table, and sequence access (`uninstall` is revoked — superuser only) |
+
+Typical setup:
+
+```sql
+\i sql/pgque.sql
+select pgque.start();                             -- optional: pg_cron ticker + maintenance
+
+create user app_orders with password '...';       -- replace with a real password
+grant pgque_writer to app_orders;
+
+create user metrics with password '...';          -- replace with a real password
+grant pgque_reader to metrics;
+```
+
+<Note>
+  DDL-class operations (`create_queue`, `drop_queue`, `start`, `stop`, `maint`, `ticker`, `force_tick`) are currently on PUBLIC execute by default. Revoke and re-grant them explicitly if your policy requires tighter control.
+</Note>
+
+## Uninstall
+
+```sql
+\i sql/pgque_uninstall.sql
+```
+
+This calls `pgque.stop()` (if `pg_cron` is present) and then `drop schema pgque cascade`. The three roles (`pgque_reader`, `pgque_writer`, `pgque_admin`) are not dropped automatically — remove them manually if no longer needed.
+
+<Warning>
+  Uninstall is destructive and irreversible. All queues, events, and consumer state are deleted. Back up any data you need before running this.
+</Warning>

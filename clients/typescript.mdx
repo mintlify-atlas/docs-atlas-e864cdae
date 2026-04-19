@@ -1,0 +1,248 @@
+---
+title: "TypeScript client for PgQue using node-postgres"
+description: "Use PgqueClient to connect, send events, subscribe consumers, receive messages, and acknowledge batches from TypeScript with node-postgres."
+---
+
+The PgQue TypeScript client (`pgque-ts`) is a thin wrapper around the PgQue SQL API using node-postgres (`pg`). It exposes `PgqueClient` with async methods for the core send/subscribe/receive/ack loop. The library lives in `clients/typescript` and is an integration reference — it is not published to npm and the API may change.
+
+---
+
+## Installation
+
+```bash
+npm install pg
+npm install --save-dev @types/pg typescript
+```
+
+Copy `src/index.ts` from `clients/typescript/src/` into your project, or reference the source directly.
+
+**Requirements:** Node.js (ESM), pg 8+, TypeScript 5+.
+
+---
+
+## PgqueClient
+
+`PgqueClient` accepts either a connection string or a `pg.ClientConfig` object and wraps a single `pg.Client` connection.
+
+```typescript
+import { PgqueClient } from './pgque';
+
+const client = new PgqueClient('postgresql://localhost/mydb');
+await client.connect();
+```
+
+Or with a config object:
+
+```typescript
+const client = new PgqueClient({
+  host: 'localhost',
+  database: 'mydb',
+  user: 'app_orders',
+  password: process.env.DB_PASSWORD,
+});
+await client.connect();
+```
+
+---
+
+## Methods
+
+### connect
+
+```typescript
+async connect(): Promise<void>
+```
+
+Opens the underlying database connection. Must be called before any other method.
+
+### close
+
+```typescript
+async close(): Promise<void>
+```
+
+Closes the connection. Call this on shutdown.
+
+### send
+
+```typescript
+async send(queue: string, payload: unknown, type = 'message'): Promise<void>
+```
+
+Publishes a single event. `payload` is serialized with `JSON.stringify` before being sent to Postgres as `jsonb`.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `queue` | `string` | required | Target queue name. |
+| `payload` | `unknown` | required | Event payload. Serialized to JSON. |
+| `type` | `string` | `'message'` | Event type tag stored in `ev_type`. |
+
+```typescript
+await client.send('orders', { order_id: 42, total: 99.95 }, 'order.created');
+```
+
+### subscribe
+
+```typescript
+async subscribe(queue: string, consumer: string): Promise<void>
+```
+
+Registers a consumer on a queue. Maps to `pgque.subscribe(queue, consumer)`. Idempotent — safe to call on startup even if the consumer is already registered.
+
+```typescript
+await client.subscribe('orders', 'processor');
+```
+
+### receive
+
+```typescript
+async receive(queue: string, consumer: string, limit = 100): Promise<PgqueMessage[]>
+```
+
+Pulls the next batch and returns up to `limit` messages. Returns an empty array if no batch is ready. Call `ack` with the `batch_id` from the first message after processing.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `queue` | `string` | required | Queue name. |
+| `consumer` | `string` | required | Consumer name. |
+| `limit` | `number` | `100` | Maximum messages to return. |
+
+```typescript
+const messages = await client.receive('orders', 'processor', 100);
+
+for (const msg of messages) {
+  console.log(msg.type, msg.payload);
+}
+
+if (messages.length > 0) {
+  await client.ack(messages[0].batch_id);
+}
+```
+
+### ack
+
+```typescript
+async ack(batchId: number): Promise<void>
+```
+
+Acknowledges the batch and advances the consumer position. Maps to `pgque.ack(batchId)`.
+
+### forceTick
+
+```typescript
+async forceTick(queue: string): Promise<void>
+```
+
+Bypasses tick thresholds and forces an immediate tick for the queue. Useful in tests and local development when not running `pg_cron`.
+
+```typescript
+// Development / testing only
+await client.forceTick('orders');
+```
+
+### ticker
+
+```typescript
+async ticker(): Promise<void>
+```
+
+Calls `pgque.ticker()` to issue ticks for all unpaused queues. Use from an external scheduler when not using `pg_cron`.
+
+---
+
+## PgqueMessage interface
+
+`PgqueMessage` maps to the `pgque.message` composite type returned by `pgque.receive`.
+
+```typescript
+interface PgqueMessage {
+  msg_id: number;
+  batch_id: number;
+  type: string;
+  payload: unknown;        // parsed from JSON by node-postgres
+  retry_count: number | null;  // null on first delivery
+  created_at: string;
+  extra1: string | null;
+  extra2: string | null;
+  extra3: string | null;
+  extra4: string | null;
+}
+```
+
+`payload` is parsed by the `pg` driver from the Postgres `jsonb` column — you receive a JavaScript object, not a string. Cast or validate it with a schema library as needed.
+
+---
+
+## Full example
+
+```typescript
+import { PgqueClient } from './pgque';
+
+const client = new PgqueClient(process.env.DATABASE_URL!);
+
+async function main() {
+  await client.connect();
+
+  // Ensure the queue and consumer exist
+  // (create_queue is idempotent — run during migrations, not here)
+  await client.subscribe('orders', 'billing-service');
+
+  // Publish an event
+  await client.send(
+    'orders',
+    { order_id: 42, total: 99.95 },
+    'order.created',
+  );
+
+  // In development: force a tick so events are visible immediately
+  await client.forceTick('orders');
+  await client.ticker();
+
+  // Consume
+  const messages = await client.receive('orders', 'billing-service', 100);
+
+  for (const msg of messages) {
+    if (msg.type === 'order.created') {
+      const { order_id, total } = msg.payload as { order_id: number; total: number };
+      console.log(`Charging for order ${order_id}: $${total}`);
+      // ... charge logic ...
+    }
+  }
+
+  if (messages.length > 0) {
+    await client.ack(messages[0].batch_id);
+  }
+
+  await client.close();
+}
+
+main().catch(console.error);
+```
+
+---
+
+## Poll loop pattern
+
+`PgqueClient` does not include a built-in consumer loop. Implement one using `setInterval` or a recursive async function:
+
+```typescript
+async function consumeLoop(client: PgqueClient, queue: string, consumer: string) {
+  while (true) {
+    const messages = await client.receive(queue, consumer, 100);
+
+    if (messages.length > 0) {
+      for (const msg of messages) {
+        await processMessage(msg);
+      }
+      await client.ack(messages[0].batch_id);
+    } else {
+      // No events — wait before polling again
+      await new Promise(resolve => setTimeout(resolve, 5_000));
+    }
+  }
+}
+```
+
+<Tip>
+For production workloads, consider using a LISTEN/NOTIFY approach (as the Python client does) to avoid constant polling. Any `NOTIFY pgque_orders` from PgQue's ticker can wake up your consumer immediately via the `pg` client's `on('notification', ...)` event.
+</Tip>

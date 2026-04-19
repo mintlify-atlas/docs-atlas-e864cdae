@@ -1,0 +1,201 @@
+---
+title: "Monitor queue health and consumer lag in PgQue"
+description: "Use get_queue_info, get_consumer_info, and status to track ticker health, consumer lag, and pending event depth across all PgQue queues."
+---
+
+PgQue ships three observability functions for day-to-day operations: `get_queue_info` for ticker and throughput metrics, `get_consumer_info` for per-consumer lag and activity, and `status` for a single-row-per-component health summary. This page covers what each function returns, how to read the output, and what conditions to alert on.
+
+## `pgque.get_queue_info()`
+
+Returns one row per queue (or one row when called with a queue name argument). Use `\x` in psql for the expanded column layout.
+
+```sql
+select * from pgque.get_queue_info('orders');
+```
+
+A healthy snapshot:
+
+```
+-[ RECORD 1 ]------------+------------------------
+queue_name               | orders
+queue_ntables            | 3
+queue_cur_table          | 2
+queue_rotation_period    | 02:00:00
+queue_switch_time        | 2026-04-17 08:03:11+00
+queue_external_ticker    | f
+queue_ticker_paused      | f
+queue_ticker_max_count   | 500
+queue_ticker_max_lag     | 00:00:03
+queue_ticker_idle_period | 00:01:00
+ticker_lag               | 00:00:01.842
+ev_per_sec               | 3.40
+ev_new                   | 12
+last_tick_id             | 1247
+```
+
+### Column reference
+
+| Column | Type | Description |
+|---|---|---|
+| `queue_name` | `text` | Queue name. |
+| `queue_ntables` | `integer` | Number of rotation tables (default 3). |
+| `queue_cur_table` | `integer` | Index of the currently active rotation table. |
+| `queue_rotation_period` | `interval` | How often the active table rotates (default 2 hours). |
+| `queue_switch_time` | `timestamptz` | When the current rotation table became active. |
+| `queue_external_ticker` | `boolean` | `true` if an external clock drives ticks for this queue. |
+| `queue_ticker_paused` | `boolean` | `true` if ticking is suspended. |
+| `queue_ticker_max_count` | `integer` | Maximum events per tick interval before a forced tick. |
+| `queue_ticker_max_lag` | `interval` | Maximum time between ticks before a forced tick (default 3 s). |
+| `queue_ticker_idle_period` | `interval` | Minimum quiet period before an idle tick is skipped. |
+| `ticker_lag` | `interval` | Wall time since the last tick. Key health signal. |
+| `ev_per_sec` | `float8` | Recent event throughput. |
+| `ev_new` | `bigint` | Events received since the last tick. |
+| `last_tick_id` | `bigint` | Most recent tick id. |
+
+## `pgque.get_consumer_info()`
+
+Returns one row per `(queue, consumer)` pair. Call with both arguments to inspect a single consumer.
+
+```sql
+select * from pgque.get_consumer_info('orders', 'processor');
+```
+
+A healthy consumer:
+
+```
+-[ RECORD 1 ]--+--------------
+queue_name     | orders
+consumer_name  | processor
+lag            | 00:00:00.520
+last_seen      | 00:00:00.201
+last_tick      | 1247
+current_batch  |
+next_tick      |
+pending_events | 0
+```
+
+A stuck consumer, the same queue a couple of hours later:
+
+```
+-[ RECORD 1 ]--+----------------
+queue_name     | orders
+consumer_name  | processor
+lag            | 02:15:33.204
+last_seen      | 02:14:59.817
+last_tick      | 1247
+current_batch  |
+next_tick      | 1389
+pending_events | 847
+```
+
+The ticker is still running — `ticker_lag` stays low in `get_queue_info`. But the worker stopped draining: `lag` and `last_seen` climbed to hours, and `pending_events` filled up. `next_tick` is non-null, indicating there are ticks available for the consumer to process.
+
+### Column reference
+
+| Column | Type | Description |
+|---|---|---|
+| `queue_name` | `text` | Queue name. |
+| `consumer_name` | `text` | Consumer name. |
+| `lag` | `interval` | Time since the consumer's last completed batch. High values mean the consumer is falling behind. |
+| `last_seen` | `interval` | Time since the consumer last called `receive`. High values mean the consumer process may have stopped. |
+| `last_tick` | `bigint` | Last tick id the consumer fully processed. |
+| `current_batch` | `bigint` | Active batch id, if the consumer currently holds an open batch. `NULL` when idle. |
+| `next_tick` | `bigint` | Next available tick id for this consumer. Non-null means there are events waiting to be fetched. |
+| `pending_events` | `bigint` | Count of events in the current table not yet included in a finished batch for this consumer. |
+
+## `pgque.status()`
+
+The one-stop diagnostic check. Returns one row per component: Postgres version, PgQue version, pg_cron job states, queue count, and consumer count.
+
+```sql
+select * from pgque.status();
+```
+
+```
+ component  | status      | detail
+------------+-------------+----------------------------------
+ postgresql | info        | PostgreSQL 17.2 on ...
+ pgque      | info        | [[your version]]
+ pg_cron    | unavailable | pg_cron not installed -- call ...
+ queues     | info        | 1 queues configured
+ consumers  | info        | 1 active subscriptions
+```
+
+When `pg_cron` is installed and `pgque.start()` has been run, you will see `ticker` and `maintenance` rows with `scheduled` status and the cron job id.
+
+Run `status()` first when something looks wrong — it quickly tells you whether the ticker is scheduled, whether pg_cron is available, and how many queues and consumers are registered.
+
+## Red flags to alert on
+
+<Warning>
+Set up alerts on the following conditions to catch problems before they affect consumers.
+</Warning>
+
+| Condition | Signal | Action |
+|---|---|---|
+| `ticker_lag` climbing past `queue_ticker_max_lag` (default 3 s) | Ticker is not running | Check pg_cron with `select * from cron.job` or verify your external scheduler. |
+| `lag` climbing into minutes | Consumer is not finishing batches | Check the worker process for errors or slowness. |
+| `last_seen` climbing into minutes | Consumer has stopped calling `receive` | Check whether the worker process is alive. |
+| `pending_events` growing without bound while `lag` is high | Stuck consumer blocking table rotation | A blocked consumer prevents event tables from being truncated; the queue will grow on disk. |
+
+A typical alerting query combining both functions:
+
+```sql
+-- Alert if ticker is lagging more than 10 seconds
+select queue_name, ticker_lag
+from pgque.get_queue_info()
+where ticker_lag > interval '10 seconds';
+
+-- Alert if any consumer has been idle for more than 5 minutes
+select queue_name, consumer_name, lag, last_seen
+from pgque.get_consumer_info()
+where last_seen > interval '5 minutes';
+```
+
+## `pgque.get_batch_info(batch_id)`
+
+For debugging an active batch — for example, to check how long a batch has been open or which tick range it spans.
+
+```sql
+select * from pgque.get_batch_info(:batch_id);
+```
+
+| Column | Type | Description |
+|---|---|---|
+| `queue_name` | `text` | Queue the batch belongs to. |
+| `consumer_name` | `text` | Consumer holding the batch. |
+| `batch_start` | `timestamptz` | When the batch was opened. |
+| `batch_end` | `timestamptz` | When the batch was closed (`NULL` if still active). |
+| `prev_tick_id` | `bigint` | Tick id at the start of the batch window. |
+| `tick_id` | `bigint` | Tick id at the end of the batch window. |
+| `lag` | `interval` | Age of the batch. |
+| `seq_start` | `bigint` | First event sequence number in the batch. |
+| `seq_end` | `bigint` | Last event sequence number in the batch. |
+
+## Experimental observability functions
+
+Additional observability functions are available in `sql/experimental/observability.sql`. Load them with `\i sql/experimental/observability.sql`. Their API and stability are not guaranteed and may change before promotion into the default install.
+
+```sql
+\i sql/experimental/observability.sql
+```
+
+Available functions:
+
+- `pgque.queue_stats()` — extended queue metrics including DLQ depth and rotation age.
+- `pgque.consumer_stats()` — consumer lag, batch activity, and pending event count.
+- `pgque.queue_health()` — automated operational checks for stuck ticker, rotation lag, and DLQ growth.
+- `pgque.otel_metrics()` — OpenTelemetry-compatible metric export rows for scraping.
+- `pgque.stuck_consumers(threshold)` — lists consumers that have not been active for longer than `threshold`.
+- `pgque.in_flight(queue)` — active batches with age and estimated event count.
+- `pgque.throughput(queue, period, bucket_size)` — time-bucketed throughput.
+- `pgque.error_rate(queue, period, bucket_size)` — time-bucketed retry and dead-letter counts.
+
+<CardGroup cols={2}>
+  <Card title="Automate ticking with pg_cron" icon="clock" href="/guides/pg-cron-setup">
+    Schedule the ticker, maintenance, and log hygiene with pg_cron.
+  </Card>
+  <Card title="Retry and dead letter queue" icon="arrows-rotate" href="/guides/retry-and-dlq">
+    Understand DLQ depth and how events move through retry.
+  </Card>
+</CardGroup>

@@ -1,0 +1,211 @@
+---
+title: "How PgQue works: ticks, batches, rotation"
+description: "PgQue uses snapshot-based batching and TRUNCATE table rotation to deliver zero dead-tuple queue semantics on any Postgres 14+ instance without bloat."
+---
+
+PgQue is architecturally different from every `SKIP LOCKED`-based queue in Postgres. Instead of claiming individual rows with locks and deleting them on acknowledgement — which creates dead tuples and eventual VACUUM pressure — PgQue groups events into **batches** separated by **tick** boundaries and discards entire table partitions via `TRUNCATE`. This page explains how each piece fits together.
+
+## Events
+
+Every message written to a PgQue queue is stored as an **event row** in the queue's active event table. Each row carries:
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `ev_id` | `bigint` | Monotonically increasing within a rotation window |
+| `ev_time` | `timestamptz` | Wall time when the event was inserted |
+| `ev_txid` | `xid8` | Transaction ID of the producing transaction |
+| `ev_retry` | `integer` | Retry attempt counter (NULL on first delivery) |
+| `ev_type` | `text` | Event type string; consumer/producer contract |
+| `ev_data` | `text` | Primary payload (JSON, protobuf, plain text) |
+| `ev_extra1`–`ev_extra4` | `text` | Free-form auxiliary fields; `ev_extra1` is table name by convention for trigger-generated events |
+
+PgQue does not interpret the payload. The `ev_type` / `ev_data` / `ev_extra1..4` contract belongs entirely to producers and consumers.
+
+## Ticks
+
+A **tick** is a position marker in the event stream. It does not carry events itself — it creates a boundary that tells consumers where one batch ends and the next begins.
+
+Ticks are created by calling `pgque.ticker()`. Until a tick exists after the events you sent, `pgque.receive()` returns zero rows. This surprises most first-time users:
+
+```sql
+-- Send an event
+select pgque.send('orders', '{"order_id": 42}'::jsonb);
+
+-- Try to receive — gets nothing until a tick exists
+select * from pgque.receive('orders', 'processor', 100);
+-- (0 rows)
+
+-- Create a tick
+select pgque.force_tick('orders');
+select pgque.ticker();
+
+-- Now receive works
+select * from pgque.receive('orders', 'processor', 100);
+-- (1 row)
+```
+
+<Warning>
+**Keep the ticker running.** No ticks means no batches means no delivery. Long pauses between ticks produce oversized batches that consumers may struggle to process. — Kreen & Pihlak, PgCon 2009
+</Warning>
+
+Each queue has tunable thresholds that control when `pgque.ticker()` actually creates a new tick:
+
+- `ticker_max_lag` — maximum wall time between ticks (default: 1 second)
+- `ticker_idle_period` — tick interval when the queue is idle
+- `ticker_max_count` — force a tick at N pending events, capping batch size
+
+Set these with `pgque.set_queue_config('queue_name', 'ticker_max_lag', '500ms')`.
+
+## Batches
+
+A **batch** is the set of events between two consecutive ticks. Consumers consume batches as atomic units: `pgque.receive()` returns all events in the next unprocessed batch, the consumer processes them, then calls `pgque.ack()` to advance its cursor.
+
+The canonical consumer loop in PgQ primitives:
+
+```sql
+-- next_batch returns NULL when there is nothing to consume
+batch_id := pgque.next_batch('orders', 'processor');
+
+-- Get all events in the batch
+SELECT * FROM pgque.get_batch_events(batch_id);
+
+-- Process events, then finalize
+SELECT pgque.finish_batch(batch_id);
+COMMIT;
+```
+
+The modern `receive`/`ack` API wraps this loop:
+
+```sql
+-- receive = next_batch + get_batch_events
+SELECT * FROM pgque.receive('orders', 'processor', 100);
+
+-- ack = finish_batch
+SELECT pgque.ack(:batch_id);
+```
+
+A batch stays assigned to its consumer until `ack` is called. Calling `receive` again before `ack` returns the same batch — the consumer cursor does not advance. This is intentional: it provides at-least-once delivery without any external state.
+
+## TRUNCATE rotation
+
+This is the mechanism that gives PgQue zero dead-tuple behavior under sustained load.
+
+Each queue is backed by **three rotating tables** — `pgque.<queue>_0`, `pgque.<queue>_1`, and `pgque.<queue>_2`. At any moment, one table is the active insert target ("current"), one holds the previous rotation window ("next"), and one is being filled by active consumers from the window before that ("previous"). When the rotation period elapses:
+
+<Steps>
+  <Step title="Rotate current → previous">
+    The active table becomes the "previous" table. Consumers finish reading from it.
+  </Step>
+  <Step title="TRUNCATE the oldest table">
+    The oldest table, whose events all consumers have already acknowledged, is `TRUNCATE`d — removing the entire partition in one operation with no dead tuples.
+  </Step>
+  <Step title="New table becomes active">
+    The freshly truncated table becomes the new active insert target.
+  </Step>
+</Steps>
+
+`TRUNCATE` removes all rows without creating dead tuple versions. Compare this with `DELETE`, which marks rows as dead and requires autovacuum to reclaim space. Under sustained load, `DELETE`-based queues accumulate dead tuples faster than autovacuum can clean them — a documented failure mode at Heroku, PlanetScale, and others. PgQue's rotation makes that entire class of problem impossible by construction.
+
+<Note>
+The rotation is managed by `pgque.maint()`, scheduled by `pgque.start()` via `pg_cron`. It is not a concern for application code.
+</Note>
+
+## Consumer cursors
+
+Each registered consumer maintains its own **independent cursor** on the shared event log. When consumer `A` and consumer `B` both subscribe to the `orders` queue, they each see every event — `A`'s position is tracked separately from `B`'s position.
+
+This is **fan-out semantics**: one `send()` reaches all consumers, with no data duplication. The event row is written once; each consumer cursor moves independently through the same shared log.
+
+This is fundamentally different from competing-consumer queues (where each event goes to exactly one worker) and from pg-boss-style fan-out (where one INSERT per subscriber per event is written at publish time). PgQue's model is closer to a Kafka topic with multiple consumer groups.
+
+## The ticker
+
+`pgque.ticker()` is a PL/pgSQL function that, when called, inspects every registered queue and creates a new tick for any queue that has crossed its `ticker_max_lag` or `ticker_max_count` threshold. It also handles rotation triggering and retry rescheduling.
+
+In production, `pgque.start()` registers four `pg_cron` jobs:
+
+| Job name | Cadence | What it does |
+|----------|---------|--------------|
+| `pgque_ticker` | Every 1 second | Calls `pgque.ticker()` — the heartbeat |
+| `pgque_retry_events` | Every 30 seconds | Moves nack'd events back into the main stream |
+| `pgque_maint` | Every 30 seconds | Rotation step 1 and vacuum |
+| `pgque_rotate_step2` | Every 10 seconds | Rotation step 2 |
+
+```sql
+-- One call to set everything up
+SELECT pgque.start();
+```
+
+Without `pg_cron`, you can drive the ticker from an external scheduler:
+
+```bash
+# Call every second from system cron, systemd timer, or an application loop
+psql -c "SELECT pgque.ticker()"
+```
+
+For tests and demos, `pgque.force_tick('queue_name')` bypasses the lag/count thresholds and schedules an immediate tick for a specific queue. It still requires `pgque.ticker()` to be called afterward to materialize the tick.
+
+## Retry queue and DLQ
+
+PgQue routes failed events through two separate tables outside the main rotation:
+
+- **Retry queue** (`pgque.retry_queue`) — events nack'd by a consumer with a retry delay. `pgque.maint_retry_events()` (run periodically by `pg_cron`) moves them back into the main event stream when their delay expires.
+- **Dead letter queue** (`pgque.dead_letter`) — events that have exceeded the queue's `max_retries` threshold. Inspectable via `pgque.dlq_inspect()`, replayable via `pgque.dlq_replay()`.
+
+Nacking an event: `pgque.nack(batch_id, msg, '30 seconds'::interval, 'reason')`. Both `nack` (per event) and `ack` (per batch) must be called — `nack` schedules the retry, `ack` advances the consumer cursor.
+
+## End-to-end flow
+
+```
+Producer                Queue tables              Consumer
+--------                ------------              --------
+pgque.send()       →    ev written to _0/_1/_2
+                                  ↓
+                        pgque.ticker() creates tick
+                                  ↓
+                        Batch boundary established
+                                  ↓
+                                           pgque.receive() → events
+                                           process(events)
+                                           pgque.ack(batch_id)
+                                                  ↓
+                                           Consumer cursor advances
+                                                  ↓
+                        pgque.maint() TRUNCATEs oldest table
+                        (zero dead tuples)
+```
+
+## Health signals
+
+Two functions surface queue and consumer health:
+
+```sql
+-- Queue-level: watch ticker_lag
+SELECT queue_name, ticker_lag, ev_per_sec, ev_new
+FROM pgque.get_queue_info('orders');
+```
+
+```sql
+-- Consumer-level: watch lag and last_seen
+SELECT queue_name, consumer_name, lag, last_seen, pending_events
+FROM pgque.get_consumer_info('orders', 'processor');
+```
+
+| Signal | What it measures | Action if high |
+|--------|-----------------|----------------|
+| `ticker_lag` | Time since last tick | Check that `pg_cron` / ticker is running |
+| Consumer `lag` | Age of last finished batch | Consumer is falling behind; scale up |
+| Consumer `last_seen` | Time since consumer last called `receive` | Consumer may have crashed |
+
+<Tip>
+`SELECT * FROM pgque.status()` gives a one-stop health summary including pg_cron job status, queue count, and consumer count.
+</Tip>
+
+<CardGroup cols={2}>
+  <Card title="Latency trade-offs" icon="clock" href="/concepts/latency-tradeoffs">
+    Understand the ~1–2s default delivery latency and how to tune it.
+  </Card>
+  <Card title="PgQue vs other queues" icon="scale-balanced" href="/concepts/comparison">
+    Full feature comparison with PGMQ, River, pg-boss, and the original PgQ.
+  </Card>
+</CardGroup>

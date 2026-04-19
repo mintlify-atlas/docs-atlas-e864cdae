@@ -1,0 +1,564 @@
+---
+title: "PgQ primitives: low-level queue operations"
+description: "Direct access to PgQ's batch, tick, and cursor primitives for integrations that need control beyond the modern send/receive/ack API."
+---
+
+PgQue ships the raw PgQ primitives alongside the modern API. Most applications should use `send`, `receive`, and `ack` — those functions wrap these primitives 1:1 with safer defaults. Use the primitives when you need to register consumers at a specific historical tick, open server-side cursors over large batches, or build a custom consumer loop with fine-grained retry control. All primitives are granted to `pgque_writer`.
+
+<Note>
+If you are building a new integration, start with the modern API in the [Publishing](/api/publishing) and [Consuming](/api/consuming) pages. Come back here only when you need the extra control the primitives expose.
+</Note>
+
+---
+
+## When to use primitives vs. the modern API
+
+| Need | Modern API | Primitives |
+|---|---|---|
+| Send events | `pgque.send` / `pgque.send_batch` | `pgque.insert_event` |
+| Register a consumer | `pgque.subscribe` | `pgque.register_consumer` / `pgque.register_consumer_at` |
+| Receive events | `pgque.receive` | `pgque.next_batch` + `pgque.get_batch_events` |
+| Acknowledge a batch | `pgque.ack` | `pgque.finish_batch` |
+| Retry one event | `pgque.nack` | `pgque.event_retry` |
+| Register at a historical tick | — | `pgque.register_consumer_at` |
+| Server-side cursor over large batch | — | `pgque.get_batch_cursor` |
+
+## Canonical consumer loop
+
+The pattern below shows the raw PgQ consumer loop that `pgque.receive` implements internally. It is reproduced here so you can adapt it when the modern API is not enough.
+
+```sql
+-- 1. Open the next batch (returns NULL if no events are ready)
+select pgque.next_batch('orders', 'processor');
+-- assume batch_id = 42
+
+-- 2. Stream all events in the batch
+select * from pgque.get_batch_events(42);
+
+-- 3. Optionally retry individual events before finishing
+select pgque.event_retry(42, :event_id, 300);   -- retry in 5 minutes
+
+-- 4. Close the batch and advance the consumer position
+select pgque.finish_batch(42);
+```
+
+---
+
+## pgque.insert_event (3-arg)
+
+```
+pgque.insert_event(queue_name text, ev_type text, ev_data text) → bigint
+```
+
+Inserts one event with no extra columns. Returns the event id.
+
+<ParamField path="queue_name" type="text" required>
+  Target queue name.
+</ParamField>
+
+<ParamField path="ev_type" type="text" required>
+  Event type string. Use an empty string if you do not need typed routing.
+</ParamField>
+
+<ParamField path="ev_data" type="text" required>
+  Event payload. No NUL bytes; encode binary data as base64 or hex.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.insert_event('orders', 'order.created', '{"order_id": 42}');
+```
+
+---
+
+## pgque.insert_event (7-arg)
+
+```
+pgque.insert_event(
+  queue_name text, ev_type text, ev_data text,
+  ev_extra1 text, ev_extra2 text, ev_extra3 text, ev_extra4 text
+) → bigint
+```
+
+Inserts one event with all four `ev_extra*` columns populated alongside the main payload. Returns the event id.
+
+<ParamField path="queue_name" type="text" required>
+  Target queue name.
+</ParamField>
+
+<ParamField path="ev_type" type="text" required>
+  Event type string.
+</ParamField>
+
+<ParamField path="ev_data" type="text" required>
+  Primary event payload.
+</ParamField>
+
+<ParamField path="ev_extra1" type="text">
+  Auxiliary data column 1. Available as `extra1` on `pgque.message`.
+</ParamField>
+
+<ParamField path="ev_extra2" type="text">
+  Auxiliary data column 2.
+</ParamField>
+
+<ParamField path="ev_extra3" type="text">
+  Auxiliary data column 3.
+</ParamField>
+
+<ParamField path="ev_extra4" type="text">
+  Auxiliary data column 4.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.insert_event(
+  'orders', 'order.created',
+  '{"order_id": 42}',
+  'tenant-123',    -- ev_extra1: tenant id
+  'us-east-1',    -- ev_extra2: region
+  null, null
+);
+```
+
+---
+
+## pgque.register_consumer
+
+```
+pgque.register_consumer(queue_name text, consumer_id text) → integer
+```
+
+Registers `consumer_id` on `queue_name`, starting from the most recent tick. Returns `1` for a new registration, `0` if the consumer was already registered.
+
+<ParamField path="queue_name" type="text" required>
+  Queue to subscribe to.
+</ParamField>
+
+<ParamField path="consumer_id" type="text" required>
+  Unique consumer name within the queue.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.register_consumer('orders', 'billing-service');
+```
+
+---
+
+## pgque.register_consumer_at
+
+```
+pgque.register_consumer_at(queue_name text, consumer_name text, tick_pos bigint) → integer
+```
+
+Registers a consumer starting at a specific historical tick id. Raises an error if `tick_pos` is not found in the tick history. Use this to replay events from a known point in the past.
+
+<ParamField path="queue_name" type="text" required>
+  Queue to subscribe to.
+</ParamField>
+
+<ParamField path="consumer_name" type="text" required>
+  Unique consumer name.
+</ParamField>
+
+<ParamField path="tick_pos" type="bigint" required>
+  Historical tick id to start from. Obtain via `pgque.get_queue_info()`.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+-- Register so the consumer replays from tick 1000 onwards
+select pgque.register_consumer_at('orders', 'audit-replay', 1000);
+```
+
+---
+
+## pgque.unregister_consumer
+
+```
+pgque.unregister_consumer(queue_name text, consumer_name text) → integer
+```
+
+Removes the subscription and all retry-queue entries owned by this consumer on `queue_name`. Returns the number of subscriptions removed.
+
+<ParamField path="queue_name" type="text" required>
+  Queue from which to remove the consumer.
+</ParamField>
+
+<ParamField path="consumer_name" type="text" required>
+  Consumer name to remove.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.unregister_consumer('orders', 'billing-service');
+```
+
+---
+
+## pgque.next_batch
+
+```
+pgque.next_batch(queue_name text, consumer_name text) → bigint
+```
+
+Activates the next batch for the consumer and returns its batch id. Returns `NULL` if no events are ready since the consumer's last tick.
+
+<ParamField path="queue_name" type="text" required>
+  Queue to poll.
+</ParamField>
+
+<ParamField path="consumer_name" type="text" required>
+  Consumer name.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.next_batch('orders', 'processor');
+-- Returns NULL if nothing is ready, or a batch_id integer
+```
+
+---
+
+## pgque.next_batch_info
+
+```
+pgque.next_batch_info(queue_name text, consumer_name text) → record
+```
+
+Same as `next_batch` but returns tick boundary metadata alongside the batch id. Useful when you need to know the tick window covered by the batch.
+
+<ParamField path="queue_name" type="text" required>
+  Queue to poll.
+</ParamField>
+
+<ParamField path="consumer_name" type="text" required>
+  Consumer name.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+**Output columns:**
+
+<ResponseField name="batch_id" type="bigint">
+  The batch id. `NULL` if no batch is available.
+</ResponseField>
+
+<ResponseField name="cur_tick_id" type="bigint">
+  The upper tick boundary of this batch.
+</ResponseField>
+
+<ResponseField name="prev_tick_id" type="bigint">
+  The lower tick boundary (exclusive) of this batch.
+</ResponseField>
+
+<ResponseField name="cur_tick_time" type="timestamptz">
+  Timestamp of the upper tick.
+</ResponseField>
+
+<ResponseField name="prev_tick_time" type="timestamptz">
+  Timestamp of the lower tick.
+</ResponseField>
+
+<ResponseField name="cur_tick_event_seq" type="bigint">
+  Event sequence number at the upper tick.
+</ResponseField>
+
+<ResponseField name="prev_tick_event_seq" type="bigint">
+  Event sequence number at the lower tick.
+</ResponseField>
+
+```sql
+select * from pgque.next_batch_info('orders', 'processor');
+```
+
+---
+
+## pgque.next_batch_custom
+
+```
+pgque.next_batch_custom(
+  queue_name text, consumer_name text,
+  min_lag interval, min_count int4, min_interval interval
+) → record
+```
+
+Activates the next batch only when the accumulated events meet all three size/age constraints. Returns the same output columns as `next_batch_info`.
+
+<ParamField path="queue_name" type="text" required>
+  Queue to poll.
+</ParamField>
+
+<ParamField path="consumer_name" type="text" required>
+  Consumer name.
+</ParamField>
+
+<ParamField path="min_lag" type="interval" required>
+  Minimum age of the oldest event in the candidate batch before it is released.
+</ParamField>
+
+<ParamField path="min_count" type="int4" required>
+  Minimum number of events that must be accumulated before the batch is opened.
+</ParamField>
+
+<ParamField path="min_interval" type="interval" required>
+  Minimum time since the previous batch was opened.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+-- Wait until at least 500 events have accumulated or 10 minutes have elapsed
+select * from pgque.next_batch_custom(
+  'orders', 'bulk-processor',
+  '5 seconds'::interval,  -- min_lag
+  500,                     -- min_count
+  '10 minutes'::interval  -- min_interval
+);
+```
+
+---
+
+## pgque.get_batch_events
+
+```
+pgque.get_batch_events(batch_id bigint) → setof record
+```
+
+Streams all events in the batch identified by `batch_id`. Call this after `next_batch` or `next_batch_info`.
+
+<ParamField path="batch_id" type="bigint" required>
+  Batch id returned by `next_batch`, `next_batch_info`, or `next_batch_custom`.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+**Output columns per row:**
+
+<ResponseField name="ev_id" type="bigint">
+  Unique event id.
+</ResponseField>
+
+<ResponseField name="ev_time" type="timestamptz">
+  When the event was inserted.
+</ResponseField>
+
+<ResponseField name="ev_txid" type="bigint">
+  Transaction id that inserted the event.
+</ResponseField>
+
+<ResponseField name="ev_retry" type="int4">
+  Number of previous delivery attempts. `NULL` on first delivery.
+</ResponseField>
+
+<ResponseField name="ev_type" type="text">
+  Event type string.
+</ResponseField>
+
+<ResponseField name="ev_data" type="text">
+  Event payload.
+</ResponseField>
+
+<ResponseField name="ev_extra1" type="text">
+  Auxiliary column 1.
+</ResponseField>
+
+<ResponseField name="ev_extra2" type="text">
+  Auxiliary column 2.
+</ResponseField>
+
+<ResponseField name="ev_extra3" type="text">
+  Auxiliary column 3.
+</ResponseField>
+
+<ResponseField name="ev_extra4" type="text">
+  Auxiliary column 4.
+</ResponseField>
+
+```sql
+select ev_id, ev_type, ev_data
+from pgque.get_batch_events(42);
+```
+
+---
+
+## pgque.get_batch_cursor (3-arg)
+
+```
+pgque.get_batch_cursor(batch_id bigint, cursor_name text, quick_limit int4) → setof record
+```
+
+Declares a server-side named cursor over the batch and immediately returns the first `quick_limit` events. Fetch additional events with `FETCH … FROM <cursor_name>`. The cursor is closed when the transaction ends.
+
+<ParamField path="batch_id" type="bigint" required>
+  Active batch id.
+</ParamField>
+
+<ParamField path="cursor_name" type="text" required>
+  Name of the server-side cursor to create.
+</ParamField>
+
+<ParamField path="quick_limit" type="int4" required>
+  Number of events to return immediately. Remaining events are fetched via the cursor.
+</ParamField>
+
+**Grant:** PUBLIC (default)
+
+```sql
+-- Open the cursor and get the first 10 events
+select * from pgque.get_batch_cursor(42, 'orders_cursor', 10);
+
+-- Fetch the next 100
+fetch 100 from orders_cursor;
+```
+
+---
+
+## pgque.get_batch_cursor (4-arg)
+
+```
+pgque.get_batch_cursor(batch_id bigint, cursor_name text, quick_limit int4, extra_where text) → setof record
+```
+
+Same as the three-argument form with an additional `WHERE` filter applied inside the cursor query. The filter is injected as a SQL fragment — never pass user-controlled strings here.
+
+<ParamField path="batch_id" type="bigint" required>
+  Active batch id.
+</ParamField>
+
+<ParamField path="cursor_name" type="text" required>
+  Name of the server-side cursor.
+</ParamField>
+
+<ParamField path="quick_limit" type="int4" required>
+  Events to return immediately.
+</ParamField>
+
+<ParamField path="extra_where" type="text" required>
+  SQL `WHERE` clause fragment. Example: `ev_type = 'order.created'`.
+</ParamField>
+
+**Grant:** PUBLIC (default)
+
+<Warning>
+`extra_where` is injected directly into the cursor query. Never interpolate user-supplied input here — use literal SQL fragments or parameterized logic outside the call.
+</Warning>
+
+```sql
+select * from pgque.get_batch_cursor(
+  42, 'orders_cursor', 10,
+  $$ev_type = 'order.created'$$
+);
+```
+
+---
+
+## pgque.finish_batch
+
+```
+pgque.finish_batch(batch_id bigint) → integer
+```
+
+Closes the batch and advances the consumer's `last_tick` position. Returns `1` on success, `0` with a warning if the batch was not found.
+
+<ParamField path="batch_id" type="bigint" required>
+  Batch id to close.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.finish_batch(42);
+```
+
+---
+
+## pgque.event_retry (timestamptz overload)
+
+```
+pgque.event_retry(batch_id bigint, event_id bigint, retry_time timestamptz) → integer
+```
+
+Places one event back on the retry queue with an absolute re-delivery timestamp. Returns `1` on success, `0` if the event is already queued for retry.
+
+<ParamField path="batch_id" type="bigint" required>
+  Batch containing the event.
+</ParamField>
+
+<ParamField path="event_id" type="bigint" required>
+  `ev_id` of the event to retry.
+</ParamField>
+
+<ParamField path="retry_time" type="timestamptz" required>
+  Absolute timestamp at which the event should be re-delivered.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.event_retry(42, 1001, now() + interval '5 minutes');
+```
+
+---
+
+## pgque.event_retry (integer overload)
+
+```
+pgque.event_retry(batch_id bigint, event_id bigint, retry_seconds integer) → integer
+```
+
+Same as the `timestamptz` overload but takes a relative delay in seconds from now.
+
+<ParamField path="batch_id" type="bigint" required>
+  Batch containing the event.
+</ParamField>
+
+<ParamField path="event_id" type="bigint" required>
+  `ev_id` of the event to retry.
+</ParamField>
+
+<ParamField path="retry_seconds" type="integer" required>
+  Seconds from now before the event is re-delivered.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.event_retry(42, 1001, 300);  -- retry in 5 minutes
+```
+
+---
+
+## pgque.batch_retry
+
+```
+pgque.batch_retry(batch_id bigint, retry_seconds integer) → integer
+```
+
+Re-queues every event in the batch after `retry_seconds`. Returns the number of events enqueued for retry.
+
+<ParamField path="batch_id" type="bigint" required>
+  Batch to retry entirely.
+</ParamField>
+
+<ParamField path="retry_seconds" type="integer" required>
+  Seconds from now before re-delivery.
+</ParamField>
+
+**Grant:** PUBLIC (default)
+
+<Tip>
+Use `batch_retry` when your processing step fails as a whole and you want to redeliver all events in the batch, rather than nacking each event individually.
+</Tip>
+
+```sql
+-- On catastrophic failure: retry the entire batch in 10 minutes
+select pgque.batch_retry(42, 600);
+```

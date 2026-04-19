@@ -1,122 +1,102 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "PgQue",
+  "theme": "aspen",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#355a7d",
+    "light": "#94b5c4",
+    "dark": "#dae1e4"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/34c6c6f6-24e0-475a-9615-39611981e0f5.jpg",
+  "logo": {
+    "light": "https://media.brand.dev/bbce1c6d-f0d7-45ea-8578-4e29b2e68eb1.jpg",
+    "dark": "https://media.brand.dev/bbce1c6d-f0d7-45ea-8578-4e29b2e68eb1.jpg"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/NikolayS/pgque"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/NikolayS/pgque"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
+              "introduction",
               "quickstart",
-              "development"
+              "installation"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Concepts",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "concepts/how-it-works",
+              "concepts/latency-tradeoffs",
+              "concepts/comparison"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Guides",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "guides/fan-out",
+              "guides/retry-and-dlq",
+              "guides/exactly-once",
+              "guides/monitoring",
+              "guides/pg-cron-setup"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "History",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "history/pgq-origins",
+              "history/architecture"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "API Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Core API",
             "pages": [
-              "api-reference/introduction"
+              "api/publishing",
+              "api/consuming",
+              "api/queue-management",
+              "api/lifecycle",
+              "api/observability",
+              "api/dead-letter-queue"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "Advanced",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api/pgq-primitives",
+              "api/trigger-helpers",
+              "api/roles-and-grants",
+              "api/experimental"
+            ]
+          },
+          {
+            "group": "Client Libraries",
+            "pages": [
+              "clients/overview",
+              "clients/python",
+              "clients/go",
+              "clients/typescript"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

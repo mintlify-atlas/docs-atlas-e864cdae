@@ -1,0 +1,211 @@
+---
+title: "Dead letter queue: inspect, replay, and purge"
+description: "Understand how PgQue routes exhausted events to the dead letter queue, and how to inspect, replay, or permanently purge those entries."
+---
+
+PgQue adds a dead letter queue (DLQ) on top of PgQ's retry queue. When `pgque.nack()` is called for an event whose `retry_count` has reached the queue's `max_retries` setting, PgQue routes the event to the `pgque.dead_letter` table instead of scheduling another retry. From there, you can inspect the failure reason, replay the event after fixing the underlying bug, or purge it permanently.
+
+---
+
+## pgque.dead_letter table
+
+The `pgque.dead_letter` table stores one row per exhausted event. It is the authoritative record of events that could not be processed within the configured retry budget.
+
+**Grants:** `SELECT` to `pgque_reader`; all privileges to `pgque_admin`.
+
+| Column | Type | Notes |
+|---|---|---|
+| `dl_id` | `bigserial` | Primary key. |
+| `dl_queue_id` | `int4` | Foreign key to `pgque.queue`. Cascades on delete. |
+| `dl_consumer_id` | `int4` | Foreign key to `pgque.consumer`. Cascades on delete. |
+| `dl_time` | `timestamptz` | Time the event was routed to the DLQ. Defaults to `now()`. |
+| `dl_reason` | `text` | Failure reason passed to the final `nack` call. Nullable. |
+| `ev_id` | `bigint` | Original event id (`ev_id` from the source queue). |
+| `ev_time` | `timestamptz` | Original event insertion time. |
+| `ev_txid` | `xid8` | Transaction id that inserted the original event. Nullable. |
+| `ev_retry` | `int4` | Retry count at the time of DLQ routing. Nullable. |
+| `ev_type` | `text` | Event type tag (`ev_type`). Nullable. |
+| `ev_data` | `text` | Event payload. Nullable. |
+| `ev_extra1` | `text` | Free-form extra column. Nullable. |
+| `ev_extra2` | `text` | Free-form extra column. Nullable. |
+| `ev_extra3` | `text` | Free-form extra column. Nullable. |
+| `ev_extra4` | `text` | Free-form extra column. Nullable. |
+
+---
+
+## When events land in the DLQ
+
+An event is routed to `pgque.dead_letter` when `pgque.nack()` is called and `msg.retry_count >= max_retries` for the queue. The default `max_retries` is set per queue via `pgque.set_queue_config`.
+
+```sql
+-- Lower the retry budget for testing
+select pgque.set_queue_config('orders', 'max_retries', '2');
+```
+
+After `max_retries` nack cycles, the next `nack` call writes the event to `pgque.dead_letter` instead of re-queuing it. The event no longer appears in `receive` output.
+
+---
+
+## pgque.dlq_inspect(queue, limit_count)
+
+```
+pgque.dlq_inspect(queue text, limit_count int default 100) → setof pgque.dead_letter
+```
+
+Returns the most recent dead-letter rows for `queue`, ordered newest first. Use this to triage failures before deciding whether to replay or purge.
+
+<ParamField path="queue" type="text" required>
+  Name of the queue whose DLQ entries to inspect.
+</ParamField>
+
+<ParamField path="limit_count" type="integer" default="100">
+  Maximum number of rows to return.
+</ParamField>
+
+**Grant:** `pgque_reader`
+
+```sql
+select dl_id, dl_reason, ev_type, ev_data
+from pgque.dlq_inspect('orders');
+
+-- Inspect up to 500 entries
+select dl_id, dl_time, dl_reason, ev_id, ev_retry, ev_data
+from pgque.dlq_inspect('orders', 500);
+```
+
+---
+
+## pgque.dlq_replay(dead_letter_id)
+
+```
+pgque.dlq_replay(dead_letter_id bigint) → bigint
+```
+
+Re-inserts one dead-letter entry into its original queue and deletes the DLQ row. The event re-enters the queue with a fresh event id and will be delivered on the next tick. Returns the new event id.
+
+<ParamField path="dead_letter_id" type="bigint" required>
+  The `dl_id` of the dead-letter row to replay.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+-- Replay a single entry identified by dl_id
+select pgque.dlq_replay(42);
+```
+
+---
+
+## pgque.dlq_replay_all(queue)
+
+```
+pgque.dlq_replay_all(queue text) → integer
+```
+
+Replays every dead-letter entry for `queue`: re-inserts all rows into the queue and removes them from `pgque.dead_letter`. Returns the number of events replayed.
+
+<ParamField path="queue" type="text" required>
+  Name of the queue whose entire DLQ to replay.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.dlq_replay_all('orders');
+```
+
+<Note>
+Replayed events re-enter the queue with their original `ev_type` and `ev_data` but receive a new `ev_id`. They go through the normal batch/tick pipeline and will be redelivered on the next tick.
+</Note>
+
+---
+
+## pgque.dlq_purge(queue, older_than)
+
+```
+pgque.dlq_purge(queue text, older_than interval default '30 days') → integer
+```
+
+Deletes dead-letter rows older than `older_than` for `queue`. Returns the number of rows deleted.
+
+<ParamField path="queue" type="text" required>
+  Name of the queue whose DLQ to purge.
+</ParamField>
+
+<ParamField path="older_than" type="interval" default="'30 days'">
+  Rows with `dl_time < now() - older_than` are deleted. Pass `'0 seconds'` to clear all entries for the queue immediately.
+</ParamField>
+
+**Grant:** `pgque_admin`
+
+<Warning>
+`dlq_purge` permanently deletes dead-letter rows. This action is irreversible — audit the entries with `dlq_inspect` before purging to avoid losing event data you may still need for forensics or replay.
+</Warning>
+
+```sql
+-- Drop entries older than 7 days
+select pgque.dlq_purge('orders', interval '7 days');
+
+-- Clear all DLQ entries for a queue (destructive)
+select pgque.dlq_purge('orders', '0 seconds'::interval);
+```
+
+---
+
+## pgque.event_dead(...)
+
+```
+pgque.event_dead(
+  batch_id    bigint,
+  event_id    bigint,
+  reason      text,
+  ev_time     timestamptz,
+  ev_txid     xid8,
+  ev_retry    int4,
+  ev_type     text,
+  ev_data     text,
+  ev_extra1   text default null,
+  ev_extra2   text default null,
+  ev_extra3   text default null,
+  ev_extra4   text default null
+) → integer
+```
+
+Inserts one row into `pgque.dead_letter`. This is the internal function called by `pgque.nack()` when retries are exhausted. Direct calls are rarely needed — prefer `nack` for normal processing flows.
+
+**Grant:** `pgque_admin`
+
+---
+
+## Complete DLQ flow example
+
+```sql
+-- 1. Set a low retry budget
+select pgque.set_queue_config('orders', 'max_retries', '2');
+
+-- 2. Send and receive
+select pgque.send('orders', '{"order_id": 43}'::jsonb);
+select pgque.force_tick('orders');
+select pgque.ticker();
+
+-- 3. Nack repeatedly until the event exhausts its retries and lands in the DLQ
+do $$
+declare v_msg pgque.message;
+begin
+  select * into v_msg from pgque.receive('orders', 'processor', 1) limit 1;
+  perform pgque.nack(v_msg.batch_id, v_msg, '0 seconds'::interval, 'still failing');
+  perform pgque.ack(v_msg.batch_id);
+end $$;
+
+-- (repeat the block above until receive returns 0 rows, then inspect)
+
+-- 4. Inspect what landed in the DLQ
+select dl_id, dl_reason, ev_id, ev_retry, ev_data
+from pgque.dlq_inspect('orders');
+
+-- 5. Replay the entry after fixing the bug
+select pgque.dlq_replay(1);
+
+-- 6. Or purge entries older than 30 days on a schedule
+select pgque.dlq_purge('orders', interval '30 days');
+```

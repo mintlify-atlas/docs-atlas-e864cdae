@@ -1,0 +1,220 @@
+---
+title: "Lifecycle: start, stop, ticker, and maint"
+description: "Manage PgQue's scheduler jobs, drive the ticker manually, run maintenance, inspect system status, and uninstall the extension cleanly."
+---
+
+PgQue's lifecycle functions start and stop the pg_cron scheduler jobs, drive the tick engine manually, perform maintenance cycles, and report system health. Most functions on this page are granted to `PUBLIC` by default — revoke and re-grant explicitly if your policy requires stricter access control.
+
+---
+
+## pgque.start()
+
+```
+pgque.start() → void
+```
+
+Schedules four pg_cron jobs in the current database:
+
+- `pgque_ticker` — runs `pgque.ticker()` every 1 second
+- `pgque_retry_events` — runs `pgque.maint_retry_events()` every 30 seconds (moves nack'd events back into the main stream)
+- `pgque_maint` — runs `pgque.maint()` every 30 seconds (rotation step 1 and vacuum)
+- `pgque_rotate_step2` — runs rotation step 2 every 10 seconds (must be its own transaction)
+
+The function is idempotent — it calls `stop()` first to remove any existing jobs before scheduling fresh ones. Raises an error if the `pg_cron` extension is not installed.
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+select pgque.start();
+
+-- Verify jobs are scheduled
+select * from pgque.status();
+```
+
+<Note>
+`pg_cron` runs jobs in one designated database (controlled by `cron.database_name`, typically `postgres`). If your PgQue schema lives in a different database, use pg_cron's cross-database pattern to schedule `pgque.ticker()` and `pgque.maint()` across databases. Without `pg_cron`, call these functions from your application scheduler on the same cadence.
+</Note>
+
+---
+
+## pgque.stop()
+
+```
+pgque.stop() → void
+```
+
+Unschedules the pg_cron jobs created by `start()` and clears the stored job IDs. Safe to call even if `pg_cron` is not installed.
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+select pgque.stop();
+```
+
+---
+
+## pgque.status()
+
+```
+pgque.status() → table(component text, status text, detail text)
+```
+
+Returns a one-row-per-component diagnostic report. Run this first when something looks off.
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+select * from pgque.status();
+```
+
+```
+ component  | status      | detail
+------------+-------------+----------------------------------
+ postgresql | info        | PostgreSQL 17.2 on ...
+ pgque      | info        | 0.1.0
+ pg_cron    | unavailable | pg_cron not installed
+ queues     | info        | 3 queues configured
+ consumers  | info        | 5 active subscriptions
+```
+
+### Output columns
+
+<ResponseField name="component" type="text">
+  Name of the subsystem being reported: `postgresql`, `pgque`, `pg_cron`, `ticker`, `maintenance`, `queues`, or `consumers`.
+</ResponseField>
+
+<ResponseField name="status" type="text">
+  Reported state: `info`, `scheduled`, `unavailable`, or an error indicator.
+</ResponseField>
+
+<ResponseField name="detail" type="text">
+  Human-readable detail string. For `pg_cron` job rows, this includes the cron job id.
+</ResponseField>
+
+---
+
+## pgque.version()
+
+```
+pgque.version() → text
+```
+
+Returns the installed PgQue version string. The value is set at assembly time by `build/transform.sh`.
+
+**Grant:** `pgque_reader`
+
+```sql
+select pgque.version();
+```
+
+---
+
+## pgque.maint()
+
+```
+pgque.maint() → integer
+```
+
+Runs one maintenance cycle in the current transaction:
+
+1. **Rotation step 1** — identifies event tables eligible for rotation and marks them.
+2. **Retry-queue processing** — moves `nack`'d events whose retry delay has elapsed back into the main event stream.
+3. **Vacuum of expired tables** — reclaims storage from rotated-out event tables.
+
+Rotation step 2 is intentionally **not** included here — it must run in its own transaction and is scheduled separately by `start()`. Returns the total number of operations performed.
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+select pgque.maint();
+```
+
+<Note>
+When using `pgque.start()`, maintenance runs automatically every 30 seconds. Call `pgque.maint()` directly only when driving PgQue from an external scheduler or in tests.
+</Note>
+
+---
+
+## pgque.ticker()
+
+```
+pgque.ticker() → bigint
+```
+
+Issues ticks for all unpaused, non-external queues that have reached a tick threshold. Returns the number of queues ticked. Call this from your scheduler every second when not using pg_cron.
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+select pgque.ticker();
+```
+
+---
+
+## pgque.ticker(queue)
+
+```
+pgque.ticker(queue text) → bigint
+```
+
+Checks whether a tick is due for a single `queue` and inserts one if so. Returns the tick id, or `NULL` if no tick was created because the thresholds have not been reached.
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+select pgque.ticker('orders');
+```
+
+<Note>
+A four-argument `ticker(queue, tick_id, timestamp, event_seq)` overload exists for queues configured with `external_ticker = true`, where ticks are pushed from an external clock source. That overload is not covered here.
+</Note>
+
+---
+
+## pgque.force_tick(queue)
+
+```
+pgque.force_tick(queue text) → bigint
+```
+
+Bypasses the tick thresholds for one queue and forces a tick immediately, regardless of event count or elapsed time. Returns the current last tick id.
+
+<Warning>
+`force_tick` is intended for tests and demos only. Do not call it on production hot paths — it circumvents the backpressure that ticker thresholds provide.
+</Warning>
+
+**Grant:** `PUBLIC` (default)
+
+```sql
+-- Test pattern: send an event, force a tick, then receive
+select pgque.send('orders', '{"order_id": 99}'::jsonb);
+select pgque.force_tick('orders');
+select pgque.ticker();
+select * from pgque.receive('orders', 'processor', 100);
+```
+
+---
+
+## pgque.uninstall()
+
+```
+pgque.uninstall() → void
+```
+
+Calls `stop()` (if pg_cron is present) and then executes `drop schema pgque cascade`, removing every PgQue object from the database. The three roles — `pgque_reader`, `pgque_writer`, and `pgque_admin` — are **not** dropped and must be removed manually if desired.
+
+**Grant:** Superuser / schema owner only. `execute` is explicitly revoked from both `pgque_admin` and `PUBLIC`.
+
+<Warning>
+`uninstall()` drops the entire `pgque` schema and all data inside it, including event tables, the dead letter queue, and configuration. This action is irreversible. All unprocessed events are permanently lost.
+
+Although `execute` is revoked from `pgque_admin`, it is not revoked from `PUBLIC` in the default install — any role that can connect can call this function. Tighten with:
+
+```sql
+revoke execute on function pgque.uninstall() from public;
+```
+</Warning>
+
+```sql
+select pgque.uninstall();
+```

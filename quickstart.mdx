@@ -1,80 +1,184 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Get started with PgQue"
+description: "Install PgQue, create a queue, send and receive your first message, and understand the tick-based delivery model in under ten minutes."
 ---
 
-## Get started in three steps
+PgQue is a zero-bloat Postgres queue engine built on PgQ's battle-tested snapshot-based architecture. This page walks through every step needed to send and receive your first message: installing the schema, creating a queue, subscribing a consumer, sending an event, advancing the queue with a tick, receiving the batch, and acknowledging it. Every command runs in `psql` against a real database and shows the expected output.
 
-Get your documentation site running locally and make your first customization.
+## Prerequisites
 
-### Step 1: Set up your local environment
+- Postgres 14 or newer (including RDS, Aurora, Cloud SQL, AlloyDB, Supabase, and Neon)
+- `psql` access to the target database
+- The PgQue repository cloned locally so `\i sql/pgque.sql` resolves — or a copy of `sql/pgque.sql` available to your `psql` session
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+<Steps>
+  <Step title="Install PgQue">
+    PgQue is a single SQL file. Run it inside a transaction so a partial failure leaves no half-built schema behind.
 
-### Step 2: Deploy your changes
+    Open `psql` from the root of the cloned repository:
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+    ```bash
+    cd /path/to/pgque
+    PAGER=cat psql --no-psqlrc -d mydb
+    ```
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+    Then install:
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+    ```sql
+    begin;
+    \i sql/pgque.sql
+    commit;
+    ```
 
-### Step 3: Go live
+    Verify the install:
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    ```sql
+    select pgque.version();
+    ```
+
+    ```
+        version
+    ----------------
+     0.1.0
+    ```
+
+    The install creates the `pgque` schema, three roles (`pgque_reader`, `pgque_writer`, `pgque_admin`), and every function used in the steps below.
+  </Step>
+
+  <Step title="Create a queue and subscribe">
+    A queue is a named, shared event log. A consumer is a named cursor into that log — multiple consumers can subscribe to the same queue and each receives every event independently (fan-out by default).
+
+    ```sql
+    select pgque.create_queue('orders');
+    select pgque.subscribe('orders', 'processor');
+    ```
+
+    ```
+     create_queue
+    --------------
+                1
+     subscribe
+    -----------
+             1
+    ```
+
+    `create_queue` returns `1` when the queue is new and `0` if it already existed — the call is idempotent. `subscribe` registers the consumer starting from the most recent tick.
+  </Step>
+
+  <Step title="Send a message">
+    Send one event to the queue. The `jsonb` overload validates and canonicalizes the payload before storing it.
+
+    ```sql
+    select pgque.send('orders', '{"order_id": 42, "total": 99.95}'::jsonb);
+    ```
+
+    ```
+     send
+    ------
+        1
+    ```
+
+    The return value is the event id (`ev_id`) — unique within the queue and monotonically increasing within a rotation window.
+  </Step>
+
+  <Step title="Tick the queue">
+    PgQue uses **snapshot-based batching**, not row-by-row claiming. Producers append events to the queue, but consumers see **batches** — the set of events between two ticks. Until a tick happens, no batch boundary exists and `pgque.receive` returns zero rows.
+
+    In production, `pg_cron` or an external scheduler calls `pgque.ticker()` every second. For development and demos, use `force_tick` to bypass the tick thresholds for one queue, then call `ticker()` to produce the tick:
+
+    ```sql
+    select pgque.force_tick('orders');
+    select pgque.ticker();
+    ```
+
+    ```
+     force_tick
+    ------------
+              1
+
+     ticker
+    --------
+          1
+    ```
+
+    `force_tick` returns the current last tick id. `ticker()` returns the number of queues it processed.
+
+    <Note>
+      `force_tick` bypasses the lag and count thresholds that normally gate tick creation. Use it in tests and demos — not in production hot paths. In production, `pg_cron` running `pgque.ticker()` every second handles this automatically.
+    </Note>
+  </Step>
+
+  <Step title="Receive messages">
+    Now that a tick has run, the batch is available:
+
+    ```sql
+    select * from pgque.receive('orders', 'processor', 100);
+    ```
+
+    ```
+     msg_id | batch_id | type    | payload                          | retry_count | created_at
+    --------+----------+---------+----------------------------------+-------------+------------------------
+          1 |        1 | default | {"order_id": 42, "total": 99.95} |             | 2026-04-17 10:00:00+00
+    (1 row)
+    ```
+
+    `retry_count` is null on first delivery. `batch_id` is shared by every row in the batch and is what you pass to `ack`.
+
+    `receive` returns up to `max_return` rows (100 here). If no batch is available it returns an empty set — poll and retry after a short sleep.
+  </Step>
+
+  <Step title="Acknowledge the batch">
+    A batch stays assigned to the consumer until it calls `ack`. Without acknowledgment, the same batch is returned on every subsequent `receive` call — the consumer's cursor does not advance.
+
+    Capture the `batch_id` with `\gset` and acknowledge:
+
+    ```sql
+    select batch_id from pgque.receive('orders', 'processor', 100) limit 1 \gset
+    select pgque.ack(:batch_id);
+    ```
+
+    ```
+     ack
+    -----
+       1
+    ```
+
+    Or, if you already saw `batch_id = 1` in the output:
+
+    ```sql
+    select pgque.ack(1);
+    ```
+
+    Confirm the queue is empty:
+
+    ```sql
+    select * from pgque.receive('orders', 'processor', 100);
+    ```
+
+    ```
+    (0 rows)
+    ```
+
+    `ack` is the modern alias for PgQ's `finish_batch`. It advances the consumer's cursor past the batch.
+  </Step>
+</Steps>
+
+## Why receive returns empty without a tick
+
+PgQue's zero-bloat guarantee comes from its tick-based architecture. Rather than locking or deleting individual rows, the engine groups events into batches bounded by ticks and rotates entire tables using `TRUNCATE` — creating zero dead tuples in the hot path. The trade-off is delivery latency: in the default configuration, end-to-end delivery is typically within 1–2 seconds (up to 1 s for the next tick plus the consumer's poll interval). The `send`, `receive`, and `ack` calls themselves stay in the microsecond range.
+
+In development, use `force_tick` + `ticker()` as shown above. In production, call `pgque.start()` once to let `pg_cron` drive ticking automatically every second.
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
-<CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+<CardGroup cols={3}>
+  <Card title="Installation" icon="download" href="/installation">
+    Full installation guide: pg_cron setup, roles and grants, running without pg_cron, and uninstall.
+  </Card>
+  <Card title="How it works" icon="book-open" href="/concepts/how-it-works">
+    The tick, batch, and rotation model explained — and why it avoids the bloat that SKIP LOCKED queues accumulate over time.
+  </Card>
+  <Card title="Fan-out pattern" icon="share-nodes" href="/guides/fan-out">
+    Add multiple independent consumers to the same queue so every subscriber receives every event.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

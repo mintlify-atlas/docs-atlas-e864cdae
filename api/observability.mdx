@@ -1,0 +1,262 @@
+---
+title: "Observability: queue info, consumer info, batch info"
+description: "Inspect live queue stats, consumer lag, and active batch details in PgQue using get_queue_info, get_consumer_info, and get_batch_info."
+---
+
+PgQue's observability functions expose live queue statistics, per-consumer lag metrics, and active batch details. All functions on this page are granted to `pgque_reader`. Because roles inherit upward (`pgque_reader` → `pgque_writer` → `pgque_admin`), any role in the hierarchy can call them.
+
+---
+
+## pgque.get_queue_info()
+
+```
+pgque.get_queue_info() → setof record
+```
+
+Returns one row per queue with its current ticker configuration and live event statistics.
+
+**Grant:** `pgque_reader`
+
+```sql
+select * from pgque.get_queue_info();
+```
+
+### Output columns
+
+<ResponseField name="queue_name" type="text">
+  Name of the queue.
+</ResponseField>
+
+<ResponseField name="queue_ntables" type="integer">
+  Number of rotation tables allocated for this queue (default: 3).
+</ResponseField>
+
+<ResponseField name="queue_cur_table" type="integer">
+  Index of the active event table (0-based within the rotation set).
+</ResponseField>
+
+<ResponseField name="queue_rotation_period" type="interval">
+  How often the event tables rotate. Default is 2 hours.
+</ResponseField>
+
+<ResponseField name="queue_switch_time" type="timestamptz">
+  Timestamp of the last table rotation.
+</ResponseField>
+
+<ResponseField name="queue_external_ticker" type="boolean">
+  When `true`, the queue does not use the built-in ticker — ticks must be pushed from an external source.
+</ResponseField>
+
+<ResponseField name="queue_ticker_paused" type="boolean">
+  When `true`, the ticker is paused and no new batches are created for this queue.
+</ResponseField>
+
+<ResponseField name="queue_ticker_max_count" type="integer">
+  Event count threshold that triggers a tick before the idle period expires.
+</ResponseField>
+
+<ResponseField name="queue_ticker_max_lag" type="interval">
+  Time threshold that forces a tick regardless of event count.
+</ResponseField>
+
+<ResponseField name="queue_ticker_idle_period" type="interval">
+  How often the ticker checks an idle queue (one with no new events).
+</ResponseField>
+
+<ResponseField name="ticker_lag" type="interval">
+  Wall-clock time since the last tick. If this grows without bound, the ticker is not running. Alert when it exceeds `queue_ticker_max_lag`.
+</ResponseField>
+
+<ResponseField name="ev_per_sec" type="float8">
+  Smoothed events-per-second rate for this queue.
+</ResponseField>
+
+<ResponseField name="ev_new" type="bigint">
+  Number of new events in the current table since the last tick.
+</ResponseField>
+
+<ResponseField name="last_tick_id" type="bigint">
+  The most recent tick id issued for this queue.
+</ResponseField>
+
+---
+
+## pgque.get_queue_info(queue)
+
+```
+pgque.get_queue_info(queue text) → setof record
+```
+
+Same columns as the zero-argument form, filtered to a single queue.
+
+**Grant:** `pgque_reader`
+
+```sql
+select queue_name, ticker_lag, ev_per_sec, ev_new, last_tick_id
+from pgque.get_queue_info('orders');
+```
+
+---
+
+## pgque.get_consumer_info()
+
+```
+pgque.get_consumer_info() → setof record
+```
+
+Returns one row per consumer across all queues.
+
+**Grant:** `pgque_reader`
+
+```sql
+select * from pgque.get_consumer_info();
+```
+
+### Output columns
+
+<ResponseField name="queue_name" type="text">
+  Name of the queue the consumer is subscribed to.
+</ResponseField>
+
+<ResponseField name="consumer_name" type="text">
+  Name of the consumer.
+</ResponseField>
+
+<ResponseField name="lag" type="interval">
+  Age of the consumer's last finished batch. High values mean the consumer is falling behind. Alert when this exceeds your SLA threshold.
+</ResponseField>
+
+<ResponseField name="last_seen" type="interval">
+  Elapsed time since the consumer last processed a batch. High values mean the consumer has stopped calling `receive`. Alert when this climbs into minutes.
+</ResponseField>
+
+<ResponseField name="last_tick" type="bigint">
+  The tick id the consumer last processed.
+</ResponseField>
+
+<ResponseField name="current_batch" type="bigint">
+  Id of the batch currently open for this consumer, if any. `NULL` when no batch is in progress.
+</ResponseField>
+
+<ResponseField name="next_tick" type="bigint">
+  The next tick id the consumer will process. `NULL` when the consumer is caught up.
+</ResponseField>
+
+<ResponseField name="pending_events" type="bigint">
+  Number of events waiting in the current table for the next tick. If this grows while `lag` is high, a stuck consumer is also blocking table rotation.
+</ResponseField>
+
+---
+
+## pgque.get_consumer_info(queue)
+
+```
+pgque.get_consumer_info(queue text) → setof record
+```
+
+Same columns, filtered to all consumers on a single queue.
+
+**Grant:** `pgque_reader`
+
+```sql
+select consumer_name, lag, last_seen, pending_events
+from pgque.get_consumer_info('orders');
+```
+
+---
+
+## pgque.get_consumer_info(queue, consumer)
+
+```
+pgque.get_consumer_info(queue text, consumer text) → setof record
+```
+
+Same columns, filtered to a single `(queue, consumer)` pair. Either argument may be `NULL` to widen the selection — for example, pass `NULL` for `queue` to find a consumer across all queues.
+
+**Grant:** `pgque_reader`
+
+```sql
+select queue_name, consumer_name, lag, last_seen, pending_events
+from pgque.get_consumer_info('orders', 'processor');
+```
+
+---
+
+## pgque.get_batch_info(batch_id)
+
+```
+pgque.get_batch_info(batch_id bigint) → record
+```
+
+Inspects an active batch. Useful for debugging a stalled consumer or measuring batch age.
+
+**Grant:** `pgque_reader`
+
+```sql
+select * from pgque.get_batch_info(42);
+```
+
+### Output columns
+
+<ResponseField name="queue_name" type="text">
+  Name of the queue this batch belongs to.
+</ResponseField>
+
+<ResponseField name="consumer_name" type="text">
+  Name of the consumer that opened this batch.
+</ResponseField>
+
+<ResponseField name="batch_start" type="timestamptz">
+  Wall-clock time when the batch was opened.
+</ResponseField>
+
+<ResponseField name="batch_end" type="timestamptz">
+  Wall-clock time when the batch was closed (ack'd). `NULL` for an in-progress batch.
+</ResponseField>
+
+<ResponseField name="prev_tick_id" type="bigint">
+  The tick id at the start of this batch's event window.
+</ResponseField>
+
+<ResponseField name="tick_id" type="bigint">
+  The tick id at the end of this batch's event window.
+</ResponseField>
+
+<ResponseField name="lag" type="interval">
+  Age of this batch relative to the current time.
+</ResponseField>
+
+<ResponseField name="seq_start" type="bigint">
+  Event sequence number at the start of the batch window.
+</ResponseField>
+
+<ResponseField name="seq_end" type="bigint">
+  Event sequence number at the end of the batch window.
+</ResponseField>
+
+---
+
+## Monitoring guidance
+
+A healthy system shows low `ticker_lag`, low consumer `lag`, and low `last_seen`. Use the following patterns as alert signals:
+
+| Signal | What to check |
+|---|---|
+| `ticker_lag` climbing past `queue_ticker_max_lag` | Ticker is not running — check pg_cron or your external scheduler |
+| `lag` climbing into minutes | Consumer is not finishing batches — check the worker |
+| `last_seen` climbing into minutes | Consumer has stopped calling `receive` — check the worker process |
+| `pending_events` growing while `lag` is high | Stuck consumer is also blocking table rotation |
+
+```sql
+-- One-stop health check
+select * from pgque.status();
+
+-- Queue throughput snapshot
+select queue_name, ticker_lag, ev_per_sec, ev_new
+from pgque.get_queue_info();
+
+-- Consumer lag across all queues
+select queue_name, consumer_name, lag, last_seen, pending_events
+from pgque.get_consumer_info()
+order by lag desc;
+```

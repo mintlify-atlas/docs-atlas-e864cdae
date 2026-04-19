@@ -1,0 +1,263 @@
+---
+title: "Python client for PgQue using psycopg 3"
+description: "Install pgque-py, use PgqueClient to send and receive, and run a handler-based consumer loop with LISTEN/NOTIFY wakeup via psycopg 3."
+---
+
+The PgQue Python client (`pgque-py`) is a thin wrapper around the PgQue SQL API using psycopg 3. It provides `PgqueClient` for direct send/receive operations and `Consumer` for a polling consumer loop with handler dispatch. The library is unpublished and still evolving — use it as an integration reference or install it directly from source.
+
+---
+
+## Installation
+
+```bash
+pip install "psycopg[binary]>=3.1"
+```
+
+The package is not yet published to PyPI. Install from the repository:
+
+```bash
+pip install ./clients/python
+```
+
+**Requirements:** Python 3.10+, psycopg 3.1+.
+
+---
+
+## PgqueClient
+
+`PgqueClient` wraps a psycopg `Connection` and exposes `send`, `send_batch`, `receive`, `ack`, and `nack`. Transaction management is the caller's responsibility — commit or roll back as needed after each operation.
+
+```python
+import psycopg
+from pgque import PgqueClient
+
+conn = psycopg.connect("postgresql://localhost/mydb", autocommit=True)
+client = PgqueClient(conn)
+```
+
+### send
+
+```python
+def send(
+    self,
+    queue: str,
+    payload=None,
+    *,
+    type: str = "default",
+) -> int
+```
+
+Sends a single message to a queue. Accepts a `dict` (serialized to JSON) or a raw `str`. Returns the event id assigned by PgQue.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `queue` | `str` | required | Target queue name. |
+| `payload` | `dict` or `str` | required | Message payload. Dicts are serialized with `json.dumps`. |
+| `type` | `str` | `"default"` | Event type tag stored in `ev_type`. |
+
+```python
+# Send a dict — serialized to JSON automatically
+event_id = client.send("orders", {"order_id": 42})
+
+# Send with an explicit event type
+event_id = client.send("orders", {"order_id": 42}, type="order.created")
+
+# Send a raw string
+event_id = client.send("orders", '{"order_id": 42}')
+```
+
+### send_batch
+
+```python
+def send_batch(
+    self,
+    queue: str,
+    type: str,
+    payloads: list,
+) -> list[int]
+```
+
+Sends multiple messages in a single transaction. Returns a list of event ids in the same order as the input.
+
+```python
+ids = client.send_batch(
+    "orders",
+    "order.created",
+    [{"order_id": 1}, {"order_id": 2}, {"order_id": 3}],
+)
+```
+
+### receive
+
+```python
+def receive(
+    self,
+    queue: str,
+    consumer: str,
+    max_messages: int = 100,
+) -> list[Message]
+```
+
+Pulls the next batch for the consumer and returns up to `max_messages` messages. Returns an empty list if no batch is ready. Call `ack` with the `batch_id` from any returned message after processing.
+
+```python
+messages = client.receive("orders", "processor", 100)
+if messages:
+    for msg in messages:
+        print(msg.type, msg.payload)
+    client.ack(messages[0].batch_id)
+    conn.commit()
+```
+
+### ack
+
+```python
+def ack(self, batch_id: int) -> int
+```
+
+Acknowledges the batch and advances the consumer position. Maps to `pgque.ack(batch_id)` / `pgque.finish_batch()`. Returns `1` on success.
+
+### nack
+
+```python
+def nack(
+    self,
+    batch_id: int,
+    msg: Message,
+    retry_after: int = 60,
+    reason: Optional[str] = None,
+) -> None
+```
+
+Negatively acknowledges one message for retry. If the message's `retry_count` has reached the queue's `max_retries`, the message is moved to the dead-letter table. After nacking individual messages, still call `ack` to finish the batch.
+
+```python
+for msg in messages:
+    try:
+        process(msg)
+    except Exception as e:
+        client.nack(msg.batch_id, msg, retry_after=300, reason=str(e))
+
+client.ack(messages[0].batch_id)
+```
+
+---
+
+## Message type
+
+The `Message` dataclass maps to the `pgque.message` composite type returned by `pgque.receive`.
+
+```python
+@dataclass
+class Message:
+    msg_id: int           # ev_id
+    batch_id: int         # batch containing this message
+    type: str             # ev_type
+    payload: str          # ev_data (cast to json.loads if needed)
+    retry_count: Optional[int]    # None on first delivery
+    created_at: datetime
+    extra1: Optional[str] = None  # ev_extra1
+    extra2: Optional[str] = None
+    extra3: Optional[str] = None
+    extra4: Optional[str] = None
+```
+
+`payload` is always a `str`. Parse it as JSON when needed:
+
+```python
+import json
+data = json.loads(msg.payload)
+```
+
+---
+
+## Consumer class
+
+`Consumer` provides a blocking poll loop with LISTEN/NOTIFY wakeup and handler dispatch. It opens its own connection internally and handles graceful shutdown on `SIGTERM` / `SIGINT`.
+
+```python
+from pgque import Consumer
+
+consumer = Consumer(
+    dsn="postgresql://localhost/mydb",
+    queue="orders",
+    name="order_processor",
+    poll_interval=30,   # seconds to wait when queue is empty
+    max_messages=100,
+    retry_after=60,     # seconds before a nacked message is retried
+)
+```
+
+### Registering handlers with @consumer.on
+
+```python
+from pgque import Message
+
+@consumer.on("order.created")
+def handle_created(msg: Message):
+    data = json.loads(msg.payload)
+    create_order(data["order_id"])
+
+@consumer.on("order.cancelled")
+def handle_cancelled(msg: Message):
+    data = json.loads(msg.payload)
+    cancel_order(data["order_id"])
+
+# Catch-all for unmatched event types
+@consumer.on("*")
+def handle_other(msg: Message):
+    logger.warning("unknown event type: %s", msg.type)
+```
+
+- If a handler returns without raising, the message is considered processed successfully.
+- If a handler raises an exception, the message is nacked with `retry_after` seconds. The exception is logged.
+- After all messages in a batch are dispatched, the batch is acked automatically.
+
+### Starting the consumer
+
+```python
+consumer.start()   # blocks until SIGTERM or SIGINT
+```
+
+The consumer listens on the `pgque_<queue_name>` Postgres channel for NOTIFY wakeups. When a notification arrives, it polls immediately rather than waiting for `poll_interval` to elapse.
+
+### Graceful shutdown
+
+```python
+# From another thread:
+consumer.stop()
+```
+
+`stop()` sets an internal flag. The running loop exits after finishing the current batch.
+
+---
+
+## Full example
+
+```python
+import json
+import logging
+from pgque import Consumer, Message
+
+logging.basicConfig(level=logging.INFO)
+
+consumer = Consumer(
+    dsn="postgresql://app_orders:secret@db/mydb",
+    queue="orders",
+    name="billing-service",
+    poll_interval=30,
+)
+
+@consumer.on("order.created")
+def handle_order_created(msg: Message):
+    order = json.loads(msg.payload)
+    charge_customer(order["order_id"], order["total"])
+
+@consumer.on("order.refunded")
+def handle_refund(msg: Message):
+    order = json.loads(msg.payload)
+    issue_refund(order["order_id"])
+
+if __name__ == "__main__":
+    consumer.start()
+```

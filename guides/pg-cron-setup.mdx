@@ -1,0 +1,187 @@
+---
+title: "Automate ticking with pg_cron"
+description: "PgQue requires a ticker to deliver events. pg_cron is the recommended default on every major managed Postgres provider — set it up in one call."
+---
+
+PgQue requires something to call `pgque.ticker()` on a regular cadence — roughly every second. Without a working ticker, producers can enqueue events but consumers will never see them, because no tick boundaries are created. `pg_cron` is the recommended default for this: it is pre-installed or one-command available on every major managed Postgres provider, and `pgque.start()` handles all four scheduled jobs in a single call.
+
+## Prerequisites
+
+`pg_cron` must be installed in the same Postgres instance as PgQue. On most managed providers it is available without any custom build or restart:
+
+- **AWS RDS / Aurora** — enable the `pg_cron` parameter group option.
+- **Cloud SQL / AlloyDB** — `CREATE EXTENSION pg_cron` (available as a built-in extension).
+- **Supabase / Neon / Crunchy Bridge** — `CREATE EXTENSION pg_cron` from the dashboard or SQL editor.
+- **Self-managed Postgres** — follow the [pg_cron setup guide](https://github.com/citusdata/pg_cron#setting-up-pg_cron).
+
+Verify pg_cron is available:
+
+```sql
+select * from pgque.status();
+```
+
+If the `pg_cron` row shows `unavailable`, pg_cron is not installed in the current database.
+
+## Starting the scheduler
+
+With pg_cron available in the same database as PgQue:
+
+```sql
+select pgque.start();
+```
+
+`pgque.start()` is idempotent — it calls `pgque.stop()` first to remove any existing jobs, then registers four cron jobs:
+
+| Job name | Schedule | Purpose |
+|---|---|---|
+| `pgque_ticker` | Every 1 s | Calls `pgque.ticker()` to create tick boundaries. |
+| `pgque_retry_events` | Every 30 s | Calls `pgque.maint_retry_events()` to move retried events back into the main stream. |
+| `pgque_maint` | Every 30 s | Rotation step 1 and vacuum of expired tables. |
+| `pgque_rotate_step2` | Every 10 s | Rotation step 2 (runs in its own transaction). |
+
+Verify the jobs are scheduled:
+
+```sql
+select * from pgque.status();
+-- or
+select jobid, jobname, schedule, command from cron.job;
+```
+
+## Stopping the scheduler
+
+To remove all four cron jobs:
+
+```sql
+select pgque.stop();
+```
+
+`pgque.stop()` is safe to call even if pg_cron is not installed.
+
+## Cross-database pg_cron
+
+pg_cron runs jobs in one designated database, set by the `cron.database_name` configuration parameter (typically `postgres`). If your PgQue schema lives in a different database, `pgque.start()` will fail because the cron jobs would be registered in the wrong database.
+
+In that case, use the pg_cron cross-database pattern to schedule the jobs manually from the `cron.database_name` database:
+
+```sql
+-- Run this in the database where pg_cron is installed (cron.database_name)
+select cron.schedule_in_database(
+    'pgque_ticker',
+    '* * * * *',
+    'select pgque.ticker()',
+    'your_pgque_database'
+);
+
+select cron.schedule_in_database(
+    'pgque_maint',
+    '*/30 * * * *',
+    'select pgque.maint()',
+    'your_pgque_database'
+);
+```
+
+<Note>
+A future release of PgQue will detect the cross-database situation automatically and emit the correct `cron.schedule_in_database` calls from `pgque.start()`.
+</Note>
+
+## pg_cron log hygiene
+
+The ticker runs every second. At that cadence, `cron.job_run_details` accumulates roughly 3,600 rows per hour from PgQue alone, with no built-in purge. Left unchecked, this table can consume significant disk space.
+
+Two options:
+
+<Tabs>
+  <Tab title="Option 1: disable successful-run logging">
+    Disable run logging globally. Failed jobs still land in the Postgres server log via `cron.log_min_messages` (default `WARNING`).
+
+    ```sql
+    alter system set cron.log_run = off;
+    -- Requires a Postgres restart to take effect
+    ```
+
+    On managed providers that do not expose `alter system`, use the parameter group or database flags UI to set `cron.log_run = off`.
+  </Tab>
+  <Tab title="Option 2: periodic purge job">
+    If other pg_cron jobs on the instance need run history — pg_cron 1.6 has no per-job logging toggle — schedule a periodic purge:
+
+    ```sql
+    select cron.schedule(
+      'pgque_purge_cron_log',
+      '0 * * * *',
+      $$delete from cron.job_run_details
+        where end_time < now() - interval '1 day'$$
+    );
+    ```
+
+    This runs every hour and deletes run details older than one day, keeping the table bounded.
+  </Tab>
+</Tabs>
+
+<Note>
+A future version of `pgque.start()` will warn about log growth and offer to schedule the purge job automatically.
+</Note>
+
+## Running without pg_cron
+
+PgQue installs and works without pg_cron. You provide the heartbeat yourself from your application or an external scheduler.
+
+<Tabs>
+  <Tab title="System cron">
+    Add two crontab entries — one for the ticker (every second is not supported in cron syntax; use a wrapper script) and one for maintenance:
+
+    ```bash
+    # /etc/cron.d/pgque  (runs every minute as fallback; tune with a loop)
+    * * * * * postgres psql -d mydb -c "select pgque.ticker()"
+    */1 * * * * postgres psql -d mydb -c "select pgque.maint()"
+    ```
+
+    For true per-second ticking from a shell loop:
+
+    ```bash
+    #!/usr/bin/env bash
+    set -Eeuo pipefail
+    while true; do
+      psql -d mydb -c "select pgque.ticker()" > /dev/null
+      sleep 1
+    done
+    ```
+  </Tab>
+  <Tab title="psql one-liners">
+    For manual operation or testing without any scheduler:
+
+    ```bash
+    # Call ticker every second
+    PAGER=cat psql --no-psqlrc -c "select pgque.ticker()"  # every 1 second
+
+    # Call maint every 30 seconds
+    PAGER=cat psql --no-psqlrc -c "select pgque.maint()"   # every 30 seconds
+    ```
+  </Tab>
+  <Tab title="Application worker loop">
+    Drive ticking from a long-running application process — for example, a background goroutine or thread:
+
+    ```python
+    import time
+    import psycopg
+
+    conn = psycopg.connect("postgresql://localhost/mydb")
+    while True:
+        conn.execute("select pgque.ticker()")
+        conn.commit()
+        time.sleep(1)
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+PgQue does not deliver messages without a working ticker. Producers can enqueue events, but consumers see nothing until a tick boundary is created. Always verify the ticker is running with `select * from pgque.status()` or by checking `ticker_lag` in `get_queue_info()`.
+</Warning>
+
+<CardGroup cols={2}>
+  <Card title="Monitor queue health" icon="chart-line" href="/guides/monitoring">
+    Use status(), get_queue_info(), and get_consumer_info() to verify the ticker is running.
+  </Card>
+  <Card title="Retry and dead letter queue" icon="arrows-rotate" href="/guides/retry-and-dlq">
+    pg_cron also drives maint_retry_events — essential for retry delivery.
+  </Card>
+</CardGroup>

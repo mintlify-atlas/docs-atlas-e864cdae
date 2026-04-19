@@ -1,0 +1,127 @@
+---
+title: "Roles and grants: pgque_reader, writer, admin"
+description: "PgQue ships three roles with inheritance. Grant the right role to each database user instead of granting individual function privileges."
+---
+
+PgQue creates three database roles at install time: `pgque_reader`, `pgque_writer`, and `pgque_admin`. The roles form an inheritance chain — each higher role includes everything the lower roles can do. Application users do not need superuser. Grant the role that matches the access pattern and let Postgres handle the rest.
+
+---
+
+## Role hierarchy
+
+```
+pgque_admin
+  └── pgque_writer
+        └── pgque_reader
+```
+
+---
+
+## pgque_reader
+
+Read-only access for dashboards, metrics collectors, and debugging tools.
+
+**Functions granted directly:**
+
+- `pgque.get_queue_info()` and `pgque.get_queue_info(queue text)`
+- `pgque.get_consumer_info()`, `pgque.get_consumer_info(queue text)`, and `pgque.get_consumer_info(queue text, consumer text)`
+- `pgque.get_batch_info(batch_id bigint)`
+- `pgque.version()`
+- `pgque.dlq_inspect(queue text, limit_count int)`
+
+**Table access:** `SELECT` on all tables in the `pgque` schema, including `pgque.dead_letter`.
+
+---
+
+## pgque_writer
+
+The role for application producers and consumers. Inherits everything from `pgque_reader` and additionally covers the full modern API and the underlying PgQ primitives.
+
+**Additional functions granted:**
+
+Modern API:
+- `pgque.send` (all overloads), `pgque.send_batch` (all overloads)
+- `pgque.subscribe`, `pgque.unsubscribe`
+- `pgque.receive`, `pgque.ack`, `pgque.nack`
+- `pgque.dlq_replay`, `pgque.dlq_replay_all`
+
+PgQ primitives:
+- `pgque.insert_event` (3-arg and 7-arg)
+- `pgque.register_consumer`, `pgque.register_consumer_at`, `pgque.unregister_consumer`
+- `pgque.next_batch`, `pgque.next_batch_info`, `pgque.next_batch_custom`
+- `pgque.get_batch_events`
+- `pgque.finish_batch`
+- `pgque.event_retry` (both overloads)
+
+---
+
+## pgque_admin
+
+The role for operators and migration scripts. Inherits everything from `pgque_writer` and additionally receives full schema access.
+
+**Additional privileges:**
+
+- `ALL` on the `pgque` schema
+- `ALL` on all tables and sequences in `pgque`
+- `EXECUTE` on all functions — **except `pgque.uninstall()`**
+- `pgque.event_dead`, `pgque.dlq_purge`
+
+<Warning>
+`pgque.uninstall()` is explicitly revoked from `pgque_admin` **and** from PUBLIC. Only a superuser or the schema owner can call it. This prevents accidental schema drops from application roles.
+</Warning>
+
+---
+
+## DDL-class operations and PUBLIC defaults
+
+The following functions are currently granted to PUBLIC by default:
+
+`create_queue`, `drop_queue`, `set_queue_config`, `start`, `stop`, `status`, `maint`, `ticker`, `force_tick`
+
+This means any connected role can call them without an explicit grant. For production deployments where you want tighter control, revoke and re-grant explicitly:
+
+```sql
+-- Tighten create_queue to pgque_admin only
+revoke execute on function pgque.create_queue(text) from public;
+grant  execute on function pgque.create_queue(text) to pgque_admin;
+```
+
+<Note>
+Tightening PUBLIC access for DDL-class operations is on the roadmap for a future release. The current defaults match PgQ's original behavior to ease migration.
+</Note>
+
+---
+
+## Typical application setup
+
+```sql
+-- Install PgQue
+\i sql/pgque.sql
+
+-- Optional: start pg_cron ticker and maintenance jobs
+select pgque.start();
+
+-- Application producer + consumer role
+create user app_orders with password '...';
+grant pgque_writer to app_orders;
+
+-- Read-only metrics / dashboard role
+create user metrics with password '...';
+grant pgque_reader to metrics;
+```
+
+---
+
+## Role and grant source
+
+Roles are created in `sql/pgque-additions/roles.sql`. Individual grants are colocated with their functions in `sql/pgque-api/*.sql` and `sql/pgque-additions/dlq.sql`. Roles are **not** dropped by `pgque.uninstall()` — remove them manually if desired after uninstalling.
+
+---
+
+## Summary table
+
+| Role | Direct grants | Inherits from |
+|---|---|---|
+| `pgque_reader` | `get_queue_info`, `get_consumer_info`, `get_batch_info`, `version`, `dlq_inspect`; `SELECT` on all tables | — |
+| `pgque_writer` | Full modern API, all PgQ primitives, `dlq_replay`, `dlq_replay_all` | `pgque_reader` |
+| `pgque_admin` | Full schema/table/sequence access, `event_dead`, `dlq_purge` — **not** `uninstall()` | `pgque_writer` |

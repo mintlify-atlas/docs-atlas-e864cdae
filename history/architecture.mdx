@@ -1,0 +1,137 @@
+---
+title: "PgQue architecture: two-layer design"
+description: "PgQue separates the battle-tested PgQ engine (pgque-core) from a modern convenience API (pgque-api). Learn how the two layers fit together."
+---
+
+PgQue has a deliberate two-layer design that keeps the proven PgQ engine separate from the modern convenience API. This separation makes it possible to trust the core — which has a 20-year production history — while iterating on the API layer without risk of breaking the queue mechanics underneath.
+
+## pgque-core: the engine layer
+
+`pgque-core` is a mechanical transformation of PgQ's ~4,028 lines of PL/pgSQL. It does not change the queue logic. It makes the code run on any Postgres 14+ instance without a C extension.
+
+The transformations applied to produce `pgque-core`:
+
+- **Schema rename** — all objects move from the `pgq` schema to `pgque`.
+- **C extension call removal** — every call into the C `pgq` extension is replaced with a pure PL/pgSQL equivalent.
+- **PG14+ modernization** — deprecated transaction ID APIs are replaced: `txid_current()` → `pg_current_xact_id()`, `txid_snapshot` → `pg_snapshot`, `xid` → `xid8`.
+- **Security hardening** — every `SECURITY DEFINER` function pins `SET search_path = pgque, pg_catalog`. No exceptions.
+- **pg_cron integration** — `pgque.start()` registers the ticker and maintenance jobs with pg_cron, replacing the `pgqd` daemon.
+- **Single-file install** — the entire schema is built into `pgque.sql` and installs with `\i pgque.sql` inside a single transaction.
+
+<Note>
+  The batch/tick/rotation/consumer-tracking logic is inherited from PgQ and is not modified. If you need to understand it, read the [PgQ concepts](/concepts/how-it-works) page or the original [PgCon 2009 slides](https://www.pgcon.org/2009/schedule/attachments/91_pgq.pdf).
+</Note>
+
+## pgque-api: the convenience layer
+
+`pgque-api` is new code (~1,500 lines) that wraps PgQ primitives in a modern SQL API. Every function in this layer is required to reduce cleanly to one or more PgQ primitive calls.
+
+The core rule:
+
+> Every modern API function must reduce cleanly to PgQ primitives. If `pgque.send()` cannot be explained as "calls `pgque.insert_event()` with these args," it is too complex.
+
+The pgque-api functions:
+
+| Function | Maps to PgQ primitive |
+|---|---|
+| `pgque.send(queue, payload)` | `pgque.insert_event()` |
+| `pgque.send_batch(queue, payloads)` | `pgque.insert_event()` × N |
+| `pgque.subscribe(queue, consumer)` | `pgque.register_consumer()` |
+| `pgque.unsubscribe(queue, consumer)` | `pgque.unregister_consumer()` |
+| `pgque.receive(queue, consumer, max)` | `pgque.next_batch()` + `pgque.get_batch_events()` |
+| `pgque.ack(batch_id)` | `pgque.finish_batch()` |
+| `pgque.nack(batch_id, …)` | `pgque.event_retry()` or `pgque.event_dead()` |
+
+## The three-table rotation mechanism
+
+The hot path in PgQue is designed to produce zero dead tuples. This is the core architectural difference from `SKIP LOCKED`-based queues.
+
+Each queue uses three rotating event tables:
+
+<Steps>
+  <Step title="Events accumulate in the current table">
+    Producers call `pgque.send()` → `pgque.insert_event()`, which writes rows into the current active event table. No locks, no status columns, no UPDATE.
+  </Step>
+  <Step title="The ticker creates a tick">
+    `pgque.ticker()` (called by pg_cron or your scheduler) checks queue thresholds — time since last tick, event count — and creates a new tick record. Ticks are the boundaries between batches.
+  </Step>
+  <Step title="Rotation: TRUNCATE, not DELETE">
+    When the rotation period expires, `pgque.ticker()` cycles the three tables: the oldest table is `TRUNCATE`d and becomes the new current table. Events in the truncated table have already been consumed — there are no dead tuples to vacuum, ever.
+  </Step>
+  <Step title="Consumer reads a batch">
+    `pgque.receive()` calls `pgque.next_batch()`, which uses a snapshot to determine which events are visible to this consumer, then `pgque.get_batch_events()` returns the rows. Each consumer maintains its own independent cursor, so fan-out is native: multiple consumers each see every event with no data duplication.
+  </Step>
+</Steps>
+
+<Warning>
+  Rotation requires a working ticker. If `pgque.ticker()` stops running, tables are not rotated and events are not delivered to consumers. Always ensure pg_cron or an external scheduler is calling `pgque.ticker()` every second.
+</Warning>
+
+## Retry queue
+
+`nack` does not put events back in the main queue. PgQue maintains a separate retry table:
+
+1. `pgque.nack(batch_id, msg, retry_after, reason)` writes the event to `pgque.retry_queue` with a `retry_after` timestamp.
+2. `pgque.maint_retry_events()` (called by `pgque.maint()`) checks for due events and re-inserts them into the main queue via `pgque.insert_event()`.
+3. If `ev_retry >= max_retries` for the queue, the event goes to `pgque.dead_letter` instead.
+
+## Dead letter queue
+
+Events that exhaust their retry budget land in `pgque.dead_letter`. From there:
+
+- `pgque.dlq_inspect()` — view dead letter events, optionally filtered by queue or consumer.
+- `pgque.dlq_replay(id)` — re-insert a specific event back into the source queue.
+- `pgque.dlq_replay_all(queue)` — replay all dead letter events for a queue.
+- `pgque.dlq_purge(queue)` — permanently delete dead letter events for a queue.
+
+## Role hierarchy
+
+PgQue creates three roles on install. Application users do not need superuser access.
+
+```
+pgque_admin
+    └── pgque_writer
+            └── pgque_reader
+```
+
+| Role | Typical user | Access |
+|---|---|---|
+| `pgque_reader` | Dashboards, metrics tooling | `get_queue_info`, `get_consumer_info`, `SELECT` on all tables |
+| `pgque_writer` | Application producers and consumers | inherits `pgque_reader` + full modern API and PgQ primitives |
+| `pgque_admin` | Operators, migration roles | inherits `pgque_writer` + full schema/table/sequence access |
+
+`pgque.uninstall()` is restricted to superuser — it is not granted to any of the three roles.
+
+## What ships in v0.1 vs experimental
+
+PgQue keeps the default install small and stable. Additional features live in `sql/experimental/` until they are ready to promote.
+
+**Default install (`\i pgque.sql`) — v0.1:**
+
+- Core engine (batching, ticking, rotation, retry queue, consumer tracking)
+- Lifecycle management (`start`, `stop`, `status`, `version`, `maint`, `ticker`, `force_tick`)
+- Queue management (`create_queue`, `drop_queue`, `set_queue_config`)
+- Modern API (`send`, `send_batch`, `subscribe`, `unsubscribe`, `receive`, `ack`, `nack`)
+- Dead letter queue (`dead_letter` table, `event_dead`, `dlq_inspect`, `dlq_replay`, `dlq_replay_all`, `dlq_purge`)
+- Observability (`get_queue_info`, `get_consumer_info`, `get_batch_info`)
+- PgQ primitives (advanced use: `insert_event`, `next_batch`, `get_batch_events`, `finish_batch`, `event_retry`, etc.)
+- Trigger helpers for change-data-capture (`jsontriga`, `logutriga`, `sqltriga`)
+- Role hierarchy (`pgque_admin`, `pgque_writer`, `pgque_reader`)
+
+**Experimental (`sql/experimental/`) — not installed by default:**
+
+- **Delayed delivery** (`send_at`) — schedule events for future delivery via a separate delayed-delivery table and maintenance hook
+- **Advanced observability** — queue/consumer stats, health checks, OTel metrics export, throughput and error-rate helpers
+
+<Info>
+  Experimental SQL can be promoted to the default install once it is clearly useful, tested, documented, and simple enough that the public API is unlikely to change.
+</Info>
+
+<CardGroup cols={2}>
+  <Card title="PgQ origins" icon="clock-rotate-left" href="/history/pgq-origins">
+    The history from Skype (2006) to PgQue (2026) and why managed Postgres required a repackage.
+  </Card>
+  <Card title="How PgQue works" icon="gear" href="/concepts/how-it-works">
+    Ticks, batches, snapshot isolation, and the rotation cycle in detail.
+  </Card>
+</CardGroup>

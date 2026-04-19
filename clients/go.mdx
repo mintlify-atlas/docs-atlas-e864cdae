@@ -1,0 +1,251 @@
+---
+title: "Go client for PgQue using pgx/v5"
+description: "Connect with pgque.Connect, send events with Client.Send, and run a polling consumer loop using NewConsumer and Handle with pgx/v5."
+---
+
+The PgQue Go client (`pgque-go`) is a thin wrapper around the PgQue SQL API backed by a pgx/v5 connection pool. It provides `Client` for direct send/receive/ack operations and `Consumer` for a polling consumer loop with per-event-type handler dispatch. The library lives in `clients/go` and is not yet published to a Go module proxy — reference it from source or copy it into your project.
+
+---
+
+## Installation
+
+```bash
+go get github.com/jackc/pgx/v5
+```
+
+The Go client module is at `github.com/NikolayS/pgque/clients/go`. Add it to your `go.mod` directly or copy the source files into your project.
+
+**Requirements:** Go 1.21+, pgx/v5.
+
+---
+
+## Connecting
+
+```go
+import (
+    "context"
+    pgque "github.com/NikolayS/pgque/clients/go"
+)
+
+ctx := context.Background()
+
+client, err := pgque.Connect(ctx, "postgresql://localhost/mydb")
+if err != nil {
+    log.Fatal(err)
+}
+defer client.Close()
+```
+
+`Connect` creates a pgx connection pool internally. The underlying `*pgxpool.Pool` is accessible via `client.Pool()` for direct SQL queries.
+
+---
+
+## Client
+
+### Send
+
+```go
+func (c *Client) Send(ctx context.Context, queue string, ev Event) (int64, error)
+```
+
+Publishes a single event to the queue. Returns the event id assigned by PgQue.
+
+`Event` has two fields:
+
+```go
+type Event struct {
+    Type    string
+    Payload any    // JSON-marshaled automatically
+}
+```
+
+If `Type` is empty, it is set to `"default"` before sending.
+
+```go
+id, err := client.Send(ctx, "orders", pgque.Event{
+    Type:    "order.created",
+    Payload: map[string]any{"order_id": 42, "total": 99.95},
+})
+```
+
+### Receive
+
+```go
+func (c *Client) Receive(ctx context.Context, queue, consumer string, maxMessages int) ([]Message, error)
+```
+
+Pulls the next batch for the consumer and returns up to `maxMessages` messages. Returns an empty slice if no batch is ready. The caller must call `Ack` after processing.
+
+```go
+msgs, err := client.Receive(ctx, "orders", "processor", 100)
+if err != nil {
+    log.Printf("receive error: %v", err)
+}
+
+for _, msg := range msgs {
+    fmt.Printf("type=%s payload=%s\n", msg.Type, msg.Payload)
+}
+
+if len(msgs) > 0 {
+    client.Ack(ctx, msgs[0].BatchID)
+}
+```
+
+### Ack
+
+```go
+func (c *Client) Ack(ctx context.Context, batchID int64) error
+```
+
+Acknowledges the batch and advances the consumer position. Maps to `pgque.ack(batchID)`.
+
+---
+
+## Message type
+
+`Message` maps to the `pgque.message` composite type returned by `pgque.receive`.
+
+```go
+type Message struct {
+    MsgID      int64      `json:"msg_id"`
+    BatchID    int64      `json:"batch_id"`
+    Type       string     `json:"type"`
+    Payload    string     `json:"payload"`     // raw JSON string; unmarshal as needed
+    RetryCount *int       `json:"retry_count"` // nil on first delivery
+    CreatedAt  time.Time  `json:"created_at"`
+    Extra1     *string    `json:"extra1"`
+    Extra2     *string    `json:"extra2"`
+    Extra3     *string    `json:"extra3"`
+    Extra4     *string    `json:"extra4"`
+}
+```
+
+`Payload` is always a raw JSON string. Unmarshal it when needed:
+
+```go
+var order struct {
+    OrderID int `json:"order_id"`
+}
+json.Unmarshal([]byte(msg.Payload), &order)
+```
+
+---
+
+## Consumer
+
+`Consumer` runs a blocking poll loop and dispatches messages to registered handlers by event type.
+
+### Creating a consumer
+
+```go
+func (c *Client) NewConsumer(queue, name string, opts ...Option) *Consumer
+```
+
+```go
+consumer := client.NewConsumer("orders", "processor",
+    pgque.WithPollInterval(10*time.Second),
+)
+```
+
+### Registering handlers
+
+```go
+type HandlerFunc func(ctx context.Context, msg Message) error
+
+func (c *Consumer) Handle(eventType string, fn HandlerFunc)
+```
+
+```go
+consumer.Handle("order.created", func(ctx context.Context, msg pgque.Message) error {
+    var order struct{ OrderID int `json:"order_id"` }
+    if err := json.Unmarshal([]byte(msg.Payload), &order); err != nil {
+        return err
+    }
+    return createOrder(ctx, order.OrderID)
+})
+
+consumer.Handle("order.cancelled", func(ctx context.Context, msg pgque.Message) error {
+    var order struct{ OrderID int `json:"order_id"` }
+    json.Unmarshal([]byte(msg.Payload), &order)
+    return cancelOrder(ctx, order.OrderID)
+})
+```
+
+### Starting the consumer
+
+```go
+func (c *Consumer) Start(ctx context.Context) error
+```
+
+`Start` blocks until `ctx` is cancelled. Use a cancellable context for graceful shutdown.
+
+```go
+ctx, cancel := context.WithCancel(context.Background())
+defer cancel()  // or cancel() on SIGTERM
+
+if err := consumer.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
+    log.Fatal(err)
+}
+```
+
+**Batch error handling:** If any handler returns a non-nil error, the batch is not acked and will be redelivered on the next poll. If all handlers succeed, the batch is acked automatically.
+
+---
+
+## Options
+
+```go
+// WithPollInterval sets the interval between poll cycles when no messages
+// are available. Default is 30 seconds.
+func WithPollInterval(d time.Duration) Option
+```
+
+---
+
+## Full example
+
+```go
+package main
+
+import (
+    "context"
+    "encoding/json"
+    "log"
+    "os"
+    "os/signal"
+    "syscall"
+
+    pgque "github.com/NikolayS/pgque/clients/go"
+)
+
+func main() {
+    ctx, stop := signal.NotifyContext(context.Background(),
+        syscall.SIGTERM, syscall.SIGINT)
+    defer stop()
+
+    client, err := pgque.Connect(ctx, os.Getenv("DATABASE_URL"))
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer client.Close()
+
+    consumer := client.NewConsumer("orders", "billing-service")
+
+    consumer.Handle("order.created", func(ctx context.Context, msg pgque.Message) error {
+        var order struct {
+            OrderID int     `json:"order_id"`
+            Total   float64 `json:"total"`
+        }
+        if err := json.Unmarshal([]byte(msg.Payload), &order); err != nil {
+            return err
+        }
+        log.Printf("charging customer for order %d: $%.2f", order.OrderID, order.Total)
+        return chargeCustomer(ctx, order.OrderID, order.Total)
+    })
+
+    log.Println("consumer started")
+    if err := consumer.Start(ctx); err != nil {
+        log.Printf("consumer stopped: %v", err)
+    }
+}
+```

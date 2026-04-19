@@ -1,0 +1,249 @@
+---
+title: "Consuming events: receive, ack, and nack"
+description: "Pull event batches from a PgQue queue using receive, acknowledge successful processing with ack, and retry or dead-letter failed messages with nack."
+---
+
+PgQue's consume API follows a three-step loop: `receive` pulls the next batch of events for a consumer, your code processes them, then `ack` finalizes the batch. If one or more events fail, call `nack` per failing event **and then** `ack` the batch — they are not alternatives.
+
+<Warning>
+`nack` and `ack` serve different purposes and must both be called on the same batch. `nack` schedules a single event for retry (or routes it to the dead letter queue when retries are exhausted). `ack` finalizes the entire batch and advances the consumer's cursor. Without `ack`, the consumer never moves forward and the same batch is redelivered indefinitely.
+</Warning>
+
+---
+
+## pgque.subscribe(queue, consumer)
+
+```
+pgque.subscribe(queue text, consumer text) → integer
+```
+
+Registers `consumer` on `queue`. The consumer starts from the most recent tick — it will not see events sent before this call. Modern alias for `pgque.register_consumer`.
+
+Returns `1` on new registration, `0` if the consumer was already registered.
+
+<ParamField path="queue" type="text" required>
+  Name of the queue to subscribe to.
+</ParamField>
+
+<ParamField path="consumer" type="text" required>
+  Unique name for this consumer. Choose a stable, descriptive identifier.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.subscribe('orders', 'processor');
+```
+
+<Note>
+Subscribe **before** producing if you need every event. A consumer subscribed after events are sent will not see those earlier events.
+</Note>
+
+---
+
+## pgque.unsubscribe(queue, consumer)
+
+```
+pgque.unsubscribe(queue text, consumer text) → integer
+```
+
+Removes `consumer` from `queue` and cleans up its retry-queue entries. Modern alias for `pgque.unregister_consumer`.
+
+<ParamField path="queue" type="text" required>
+  Name of the queue.
+</ParamField>
+
+<ParamField path="consumer" type="text" required>
+  Name of the consumer to remove.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.unsubscribe('orders', 'processor');
+```
+
+---
+
+## pgque.receive(queue, consumer, max_return)
+
+```
+pgque.receive(queue text, consumer text, max_return int default 100) → setof pgque.message
+```
+
+Pulls the next batch for `consumer` on `queue` and streams up to `max_return` messages. Returns an empty set if no batch is ready — this is normal when no tick has occurred since the last `ack`.
+
+Each returned row is a `pgque.message` composite (see below). All rows in one call share the same `batch_id`.
+
+<ParamField path="queue" type="text" required>
+  Name of the queue to read from.
+</ParamField>
+
+<ParamField path="consumer" type="text" required>
+  Name of the subscribed consumer.
+</ParamField>
+
+<ParamField path="max_return" type="integer" default="100">
+  Maximum number of messages to return from the batch. If the batch contains more events, the remainder are available on the next `receive` call after `ack`.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select * from pgque.receive('orders', 'processor', 100);
+```
+
+### pgque.message composite type
+
+Every row returned by `receive` is a `pgque.message`. The same type is passed to `nack`.
+
+<ResponseField name="msg_id" type="bigint">
+  Event id (`ev_id`). Unique within the queue, monotonically increasing within a rotation window.
+</ResponseField>
+
+<ResponseField name="batch_id" type="bigint">
+  The batch this message belongs to. Pass to `ack` and `nack`. All rows from one `receive` call share the same `batch_id`.
+</ResponseField>
+
+<ResponseField name="type" type="text">
+  Event type tag (`ev_type`), e.g. `'order.created'`. May be `null` for events sent without an explicit type (defaults to `'default'`).
+</ResponseField>
+
+<ResponseField name="payload" type="text">
+  Event data (`ev_data`) as text. Cast to `jsonb` for JSON access: `(msg.payload::jsonb->>'order_id')`.
+</ResponseField>
+
+<ResponseField name="retry_count" type="integer">
+  `NULL` on first delivery. Incremented on each redelivery after a `nack`. Compare against the queue's `max_retries` to decide when to give up.
+</ResponseField>
+
+<ResponseField name="created_at" type="timestamptz">
+  Original event insertion time (`ev_time`).
+</ResponseField>
+
+<ResponseField name="extra1" type="text">
+  Free-form `ev_extra1` column. May be `null`.
+</ResponseField>
+
+<ResponseField name="extra2" type="text">
+  Free-form `ev_extra2` column. May be `null`.
+</ResponseField>
+
+<ResponseField name="extra3" type="text">
+  Free-form `ev_extra3` column. May be `null`.
+</ResponseField>
+
+<ResponseField name="extra4" type="text">
+  Free-form `ev_extra4` column. May be `null`.
+</ResponseField>
+
+---
+
+## pgque.ack(batch_id)
+
+```
+pgque.ack(batch_id bigint) → integer
+```
+
+Closes the batch and advances the consumer's cursor past it. Modern alias for `pgque.finish_batch`. Returns `1` on success, `0` if the batch was not found.
+
+<ParamField path="batch_id" type="bigint" required>
+  The batch id from `pgque.message.batch_id`. Call once per batch, after processing all messages (including any `nack` calls for individual events).
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+select pgque.ack(42);
+```
+
+---
+
+## pgque.nack(batch_id, msg, retry_after, reason)
+
+```
+pgque.nack(
+  batch_id   bigint,
+  msg        pgque.message,
+  retry_after interval default '60 seconds',
+  reason     text default null
+) → integer
+```
+
+Negative-acknowledges one message. If `msg.retry_count` is below the queue's `max_retries`, the event is re-queued for delivery after `retry_after`. When `retry_count >= max_retries`, the event is routed to `pgque.dead_letter` instead. Returns `1`.
+
+Call `nack` once per failed event, then call `ack` once for the batch.
+
+<ParamField path="batch_id" type="bigint" required>
+  The batch id. Pass `msg.batch_id` from the received message.
+</ParamField>
+
+<ParamField path="msg" type="pgque.message" required>
+  The full `pgque.message` row as returned by `receive`. PgQue reads `retry_count` and other fields from this record.
+</ParamField>
+
+<ParamField path="retry_after" type="interval" default="'60 seconds'">
+  Delay before the event is eligible for redelivery. Pass `'0 seconds'` to requeue immediately (useful in tests).
+</ParamField>
+
+<ParamField path="reason" type="text">
+  Optional human-readable failure reason. Stored in `pgque.dead_letter.dl_reason` when retries are exhausted.
+</ParamField>
+
+**Grant:** `pgque_writer`
+
+```sql
+perform pgque.nack(msg.batch_id, msg, interval '5 minutes', 'validation failed');
+```
+
+---
+
+## Consumer loop pattern
+
+A complete consume loop in PL/pgSQL:
+
+```sql
+do $$
+declare
+  v_msg pgque.message;
+begin
+  -- 1. Pull the next batch (up to 100 messages)
+  for v_msg in
+    select * from pgque.receive('orders', 'processor', 100)
+  loop
+    begin
+      -- 2. Process the event
+      insert into processed_orders (order_id)
+      values ((v_msg.payload::jsonb->>'order_id')::int);
+
+    exception when others then
+      -- 3a. On failure: nack this event (schedule retry or route to DLQ)
+      perform pgque.nack(v_msg.batch_id, v_msg,
+                         interval '60 seconds',
+                         sqlerrm);
+    end;
+  end loop;
+
+  -- 3b. Always ack the batch to advance the consumer cursor
+  perform pgque.ack(v_msg.batch_id);
+end $$;
+```
+
+For exactly-once processing, wrap `receive`, your business writes, and `ack` in a single transaction:
+
+```sql
+begin;
+  create temp table msgs as
+    select * from pgque.receive('orders', 'processor', 100);
+
+  insert into processed_orders (order_id, status)
+  select (payload::jsonb->>'order_id')::int, 'done'
+  from msgs;
+
+  select pgque.ack((select distinct batch_id from msgs limit 1));
+commit;
+```
+
+<Tip>
+All rows from one `receive` call share the same `batch_id`. You can safely use `select distinct batch_id from msgs limit 1` to capture it.
+</Tip>

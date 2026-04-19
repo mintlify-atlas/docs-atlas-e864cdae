@@ -1,0 +1,135 @@
+---
+title: "Client library overview and SQL-first integration"
+description: "PgQue is SQL-first — any Postgres driver works natively. Example client libraries for Python, Go, and TypeScript show integration patterns."
+---
+
+PgQue is a SQL-first queue engine. Every operation — publishing, consuming, acknowledging, subscribing — is a plain Postgres function call. Any language with a Postgres driver can use PgQue without a dedicated client library. The example client libraries for Python, Go, and TypeScript demonstrate integration patterns rather than shipping as stable SDKs. Contributions are welcome.
+
+---
+
+## Using PgQue from any language
+
+The three calls below are all you need to implement a producer and consumer loop in any language:
+
+```sql
+-- Publish an event
+select pgque.send('orders', '{"order_id": 42}'::jsonb);
+
+-- Receive up to 100 events as the "processor" consumer
+select * from pgque.receive('orders', 'processor', 100);
+
+-- Acknowledge the batch (batch_id comes from the receive result)
+select pgque.ack(:batch_id);
+```
+
+The full loop — including retries and dead-letter handling — is covered in the [Consuming](/api/consuming) reference. You only need the client libraries if you want higher-level conveniences such as handler dispatch, LISTEN/NOTIFY wakeup, or automatic retry logic.
+
+---
+
+## Before first use
+
+Regardless of the language, two setup steps are required before a consumer can receive events:
+
+```sql
+-- Create the queue (idempotent)
+select pgque.create_queue('orders');
+
+-- Register the consumer
+select pgque.subscribe('orders', 'processor');
+```
+
+After that, `receive` returns events as soon as the ticker has created at least one tick. In local development, call `pgque.force_tick('orders')` manually if you are not running `pg_cron`.
+
+---
+
+## Client libraries
+
+<CardGroup cols={3}>
+  <Card title="Python" icon="python" href="/clients/python">
+    psycopg 3 wrapper with a `Consumer` class and `@consumer.on` decorator for handler dispatch.
+  </Card>
+  <Card title="Go" icon="golang" href="/clients/go">
+    pgx/v5 client with `Client.Send`, `Client.Receive`, and a polling `Consumer` with `Handle` registration.
+  </Card>
+  <Card title="TypeScript" icon="js" href="/clients/typescript">
+    node-postgres wrapper exposing `send`, `subscribe`, `receive`, and `ack` as async methods.
+  </Card>
+</CardGroup>
+
+---
+
+## SQL pattern reference
+
+<CodeGroup>
+
+```python Python (psycopg 3)
+import psycopg, json
+
+with psycopg.connect("postgresql://localhost/mydb") as conn:
+    # Send
+    conn.execute(
+        "select pgque.send(%s, %s::jsonb)",
+        ("orders", json.dumps({"order_id": 42}))
+    )
+    conn.commit()
+
+    # Receive
+    rows = conn.execute(
+        "select * from pgque.receive(%s, %s, %s)",
+        ("orders", "processor", 100)
+    ).fetchall()
+
+    if rows:
+        batch_id = rows[0][1]
+        # ... process rows ...
+        conn.execute("select pgque.ack(%s)", (batch_id,))
+        conn.commit()
+```
+
+```go Go (pgx/v5)
+ctx := context.Background()
+pool, _ := pgxpool.New(ctx, "postgresql://localhost/mydb")
+
+// Send
+var eid int64
+pool.QueryRow(ctx,
+    "select pgque.send($1, $2, $3::jsonb)",
+    "orders", "order.created", `{"order_id":42}`,
+).Scan(&eid)
+
+// Receive
+rows, _ := pool.Query(ctx,
+    "select * from pgque.receive($1, $2, $3)",
+    "orders", "processor", 100,
+)
+defer rows.Close()
+// ... scan rows, then ack ...
+pool.Exec(ctx, "select pgque.ack($1)", batchID)
+```
+
+```typescript TypeScript (node-postgres)
+import { Client } from 'pg';
+
+const client = new Client('postgresql://localhost/mydb');
+await client.connect();
+
+// Send
+await client.query(
+  'select pgque.send($1, $2, $3::jsonb)',
+  ['orders', 'order.created', JSON.stringify({ order_id: 42 })]
+);
+
+// Receive
+const result = await client.query(
+  'select * from pgque.receive($1, $2, $3)',
+  ['orders', 'processor', 100]
+);
+
+if (result.rows.length > 0) {
+  const batchId = result.rows[0].batch_id;
+  // ... process rows ...
+  await client.query('select pgque.ack($1)', [batchId]);
+}
+```
+
+</CodeGroup>

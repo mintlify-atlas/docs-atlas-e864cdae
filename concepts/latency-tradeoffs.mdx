@@ -1,0 +1,98 @@
+---
+title: "PgQue latency trade-offs and when to use it"
+description: "PgQue optimizes for stability and zero bloat, not sub-millisecond dispatch. Understand the ~1–2s default delivery window and when to choose something else."
+---
+
+PgQue is built for stability under sustained load, not for the smallest possible gap between `send` and `receive`. The snapshot-based batching model that eliminates dead-tuple bloat comes with a well-defined latency trade-off. This page explains the numbers, how to tune them, and when PgQue is — and is not — the right tool.
+
+## Two kinds of latency
+
+PgQue has two distinct latency characteristics that are easy to conflate:
+
+**End-to-end delivery latency** is the time between a producer calling `pgque.send()` and a consumer being able to `receive()` the event. In the default configuration this is typically **1–2 seconds**: up to 1 second waiting for the next tick (controlled by `ticker_max_lag`, default 1s), plus the consumer's own poll interval.
+
+**Per-call latency** is the time the `send`, `receive`, and `ack` functions themselves take to execute. These are PL/pgSQL functions operating on ordinary Postgres tables. On modern hardware they run in the **microsecond range** — the benchmark numbers on a laptop show ~86k single-event inserts per second and ~2.4M events/second consumer read rate. The functions are not the bottleneck.
+
+<Note>
+Sub-second delivery is achievable by tuning tick frequency. Sub-millisecond delivery is not a design goal of PgQue's current architecture.
+</Note>
+
+## How the tick interval drives latency
+
+The default `ticker_max_lag` is 1 second. This means the ticker waits up to 1 second before creating a new tick, even if events are already waiting. A consumer polling on a 1-second interval adds another second on top of that. In the worst case (event arrives just after a tick, consumer polls just after checking), delivery takes ~2 seconds.
+
+The relationship:
+
+```
+end-to-end latency ≈ ticker_max_lag + consumer_poll_interval
+```
+
+Both are configurable.
+
+## Reducing delivery latency
+
+### Tune tick frequency
+
+Lower `ticker_max_lag` to create ticks more frequently:
+
+```sql
+-- Tick every 200ms instead of every 1s
+SELECT pgque.set_queue_config('orders', 'ticker_max_lag', '200ms');
+```
+
+This reduces the maximum wait for a batch boundary from 1 second to 200ms. At 100ms you approach the practical floor with the pg_cron-based architecture (pg_cron schedules at per-second granularity; sub-second tick rates require the application to call `pgque.ticker()` directly).
+
+### Cap batch size with ticker_max_count
+
+Force a tick when a threshold number of events accumulates, regardless of elapsed time:
+
+```sql
+-- Tick when 1000 events are pending, even if ticker_max_lag hasn't elapsed
+SELECT pgque.set_queue_config('orders', 'ticker_max_count', '1000');
+```
+
+Under high-throughput bursts, this bounds the time from "event inserted" to "batch boundary exists" independently of wall time.
+
+### Use force_tick for tests and demos
+
+`pgque.force_tick('queue_name')` bypasses both `ticker_max_lag` and `ticker_max_count` thresholds and schedules an immediate tick for one queue. You still need to call `pgque.ticker()` afterward:
+
+```sql
+SELECT pgque.force_tick('orders');
+SELECT pgque.ticker();
+```
+
+<Warning>
+`force_tick` is intended for tests, demos, and manual operation. Do not use it in production hot paths — it skips the lag/count guards that prevent oversized batches.
+</Warning>
+
+### Future direction: logical-decoding wake-ups
+
+The README notes a planned path to sub-second delivery without shrinking the tick interval: using Postgres logical decoding to wake up consumers immediately when a tick is created, rather than polling. This would decouple delivery latency from the tick interval and poll cadence. It is not available in the current release.
+
+## Choose PgQue when...
+
+- **You need event-driven fan-out** — multiple independent consumers each receive every event through their own cursor, without data duplication or competing-consumer races.
+- **Bloat is a concern** — you have seen (or want to avoid) autovacuum struggles with `SKIP LOCKED`-based queues under sustained load.
+- **Language-agnostic SQL API matters** — your producers and consumers span multiple languages or services; any Postgres driver works.
+- **You want Postgres-native durability** — ACID transactions, WAL, replication, point-in-time recovery, and SQL introspection all apply to queue data.
+- **You run on managed Postgres** — RDS, Aurora, Cloud SQL, AlloyDB, Supabase, Neon, or any other provider. No C extension, no `shared_preload_libraries`, no restart.
+- **1–2 second delivery latency is acceptable** — background processing, analytics pipelines, event fan-out, audit streams, integration triggers.
+
+## Choose a job queue instead when...
+
+- **Sub-3ms dispatch is required** — real-time user-facing workflows where latency is observable. Consider River (Go) or pg-boss.
+- **Per-job priorities** — you need some jobs to jump the queue. PgQue has no per-event priority; all events in a batch are served in insertion order.
+- **Cron scheduling** — you want a job framework to own recurring job definitions. PgQue is an event stream; `pg_cron` handles recurring work at the infrastructure level.
+- **Unique jobs** — deduplication at enqueue time (Oban's `unique` option, pg-boss's `singletonKey`) is not in PgQue's model.
+- **Deep ecosystem integration** — Elixir (Oban), Ruby (Que, Sidekiq), Go (River), Node.js (pg-boss, graphile-worker) each have mature worker frameworks with retries, telemetry, UI dashboards, and ecosystem-specific idioms. PgQue does not try to be a worker framework.
+- **Per-job lifecycle tracking** — started\_at, completed\_at, error details stored per job. PgQue tracks consumer cursor position, not individual job state.
+
+<CardGroup cols={2}>
+  <Card title="How PgQue works" icon="gear" href="/concepts/how-it-works">
+    Deep dive into ticks, batches, TRUNCATE rotation, and consumer cursors.
+  </Card>
+  <Card title="PgQue vs other queues" icon="scale-balanced" href="/concepts/comparison">
+    Full feature comparison with PGMQ, River, pg-boss, Que, and the original PgQ.
+  </Card>
+</CardGroup>
